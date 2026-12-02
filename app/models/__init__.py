@@ -40,6 +40,7 @@ from app.models.deliverability import (
     PlacementTest,
     PlacementTestStatus,
 )
+from app.models.draft import Draft
 from app.models.lead import (
     DncKind,
     DoNotContact,
@@ -102,6 +103,7 @@ __all__ = [
     "Mailbox",
     "MailboxStatus",
     "QuickReply",
+    "Draft",
     "RecipientStatus",
     "Reply",
     "ReplyAnswer",
