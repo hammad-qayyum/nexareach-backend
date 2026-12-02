@@ -17,6 +17,7 @@ from app.models import (
     CampaignRecipient,
     DealsHandover,
     DealsLeadResult,
+    Draft,
     FollowUpEmail,
     FollowUpStatus,
     Lead,
@@ -26,7 +27,7 @@ from app.models import (
     ReplyKind,
     User,
 )
-from app.services import deals_handover, replies, sending
+from app.services import deals_handover, drafts, replies, sending
 from app.services.app_settings import business_fields
 from app.services.audit import log_activity
 from app.services.templates import lead_fields
@@ -121,11 +122,21 @@ class LeadDetails(BaseModel):
     first_email_at: datetime | None
 
 
+class WritingOut(BaseModel):
+    """Someone with a half-written answer to this reply (an auto-draft), so two people don't both answer."""
+
+    user_id: int
+    name: str
+    updated_at: datetime
+
+
 class ReplyDetail(ReplyOut):
     text: str
     full_text: str
     thread: list[ThreadItem]
     details: LeadDetails
+    # Left out while nobody has a draft answer.
+    writing: list[WritingOut] = Field(default_factory=list, exclude_if=lambda v: not v)
 
 
 class CountOut(BaseModel):
@@ -432,6 +443,15 @@ def _detail(db: DB, reply: Reply) -> ReplyDetail:
         full_text=reply.full_text,
         thread=_thread(db, reply),
         details=_details(db, reply, lead, campaign),
+        writing=[
+            WritingOut(user_id=uid, name=name, updated_at=at)
+            for uid, name, at in db.execute(
+                select(User.id, User.name, Draft.updated_at)
+                .join(User, User.id == Draft.user_id)
+                .where(Draft.kind == "reply", Draft.reply_id == reply.id)
+                .order_by(Draft.updated_at.desc())
+            )
+        ],
     )
 
 
@@ -475,6 +495,9 @@ def answer_reply(reply_id: int, body: AnswerIn, db: DB, user: EditorUser, actor:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "mailbox_archived")
     result = replies.answer(db, reply, body.body, user.id, actor, sending.now())
     ok = result.answer.status == AnswerStatus.SENT
+    if ok:
+        drafts.remove(db, user.id, "reply", reply.id)  # sent: the half-written copy is done with
+        db.commit()
     return AnswerOut(ok=ok, detail=result.detail, reply=_detail(db, reply))
 
 

@@ -38,7 +38,7 @@ from app.models import (
     campaign_exclusions,
     lead_group_members,
 )
-from app.services import deals, mailer, pacing, replies, sending
+from app.services import deals, drafts, mailer, pacing, replies, sending
 from app.services.app_settings import BUSINESS_FIELDS, business_fields, email_footer
 from app.services.audit import changes, log_activity, snapshot
 from app.services.csv_export import csv_response
@@ -145,6 +145,8 @@ class CampaignIn(Schedule):
     mailbox_ids: list[int] = Field(default_factory=list, max_length=100)
     # Deals' service for leads from this campaign (a key from Deals' service list), sent at handover.
     deals_service_key: str | None = Field(default=None, max_length=50)
+    # The auto-draft this campaign was written in (removed once the campaign is saved).
+    draft_key: str | None = Field(default=None, max_length=64)
 
 
 class CampaignUpdateIn(BaseModel):
@@ -574,6 +576,7 @@ def create_campaign(body: CampaignIn, db: DB, user: EditorUser, actor: CurrentAc
     )
     db.add(campaign)
     db.flush()
+    drafts.remove(db, user.id, "campaign", body.draft_key)
     log_activity(
         db,
         actor,
@@ -621,7 +624,7 @@ def get_campaign(campaign_id: int, db: DB, _: CurrentUser) -> CampaignOut:
 
 @router.patch("/{campaign_id}", response_model=CampaignOut)
 def update_campaign(
-    campaign_id: int, body: CampaignUpdateIn, db: DB, _: EditorUser, actor: CurrentActor
+    campaign_id: int, body: CampaignUpdateIn, db: DB, user: EditorUser, actor: CurrentActor
 ) -> CampaignOut:
     campaign = _get(db, campaign_id)
     sent = body.model_dump(exclude_unset=True)
@@ -683,7 +686,10 @@ def update_campaign(
             before=old,
             after=new,
         )
-        db.commit()
+    if "subject" in sent or "body" in sent:
+        # Saved from the Edit form: its unsaved-changes draft is done with.
+        drafts.remove(db, user.id, "campaign_edit", campaign.id)
+    db.commit()
     return _full(db, campaign)
 
 
