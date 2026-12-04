@@ -1,15 +1,17 @@
 import time
 from collections.abc import Callable
 from datetime import date, datetime
+from typing import Literal, Self
 
 from fastapi import APIRouter, HTTPException, status
-from pydantic import BaseModel, EmailStr, Field
+from pydantic import BaseModel, EmailStr, Field, model_validator
 from sqlalchemy import delete, exists, select
 
 from app.api.deps import DB, CurrentActor, CurrentUser, EditorUser
 from app.core.config import get_settings
 from app.core.crypto import encrypt
 from app.models import (
+    AuthMethod,
     Campaign,
     CampaignRecipient,
     CampaignStatus,
@@ -18,7 +20,7 @@ from app.models import (
     SmtpSecurity,
     campaign_mailboxes,
 )
-from app.services import alerts, mailer, warmup
+from app.services import alerts, google_auth, mailer, warmup
 from app.services.audit import changes, log_activity, snapshot
 from app.services.auth import normalize_email
 from app.services.sending import now, sent_today
@@ -43,6 +45,8 @@ AUDIT_FIELDS = [
     "ramp_up_enabled",
     "ramp_start_limit",
     "warmup_enabled",
+    "auth_method",
+    "oauth_account",
 ]
 
 
@@ -59,6 +63,10 @@ class MailboxOut(BaseModel):
     smtp_port: int
     smtp_security: SmtpSecurity
     smtp_username: str
+    # PASSWORD (webmail, or a Google App Password), GOOGLE_OAUTH ("Connect with Google") or GOOGLE_ADMIN.
+    auth_method: AuthMethod
+    # The Google account that allowed access (GOOGLE_OAUTH).
+    oauth_account: str | None = None
     imap_host: str | None
     imap_port: int
     sent_folder: str | None
@@ -93,11 +101,15 @@ class MailboxOut(BaseModel):
 class MailboxIn(BaseModel):
     email: EmailStr
     display_name: str = Field(min_length=1, max_length=200)
-    smtp_host: str = Field(min_length=1, max_length=255)
-    smtp_port: int = Field(ge=1, le=65535)
-    smtp_security: SmtpSecurity
-    smtp_username: str = Field(min_length=1, max_length=320)
-    smtp_password: str = Field(min_length=1, max_length=500)
+    # PASSWORD: the servers below with a password (webmail / cPanel, or Gmail with an App Password).
+    # GOOGLE_ADMIN: a Google Workspace mailbox through the admin connection (Settings → Google): no servers
+    # or password needed. ("Connect with Google" mailboxes are added through /api/google/connect instead.)
+    auth_method: Literal[AuthMethod.PASSWORD, AuthMethod.GOOGLE_ADMIN] = AuthMethod.PASSWORD
+    smtp_host: str | None = Field(default=None, min_length=1, max_length=255)
+    smtp_port: int | None = Field(default=None, ge=1, le=65535)
+    smtp_security: SmtpSecurity | None = None
+    smtp_username: str | None = Field(default=None, min_length=1, max_length=320)
+    smtp_password: str | None = Field(default=None, min_length=1, max_length=500)
     # Incoming mail server for the Sent copy (cPanel: same host as SMTP, port 993). Blank = no copy.
     imap_host: str | None = Field(default=None, max_length=255)
     imap_port: int = Field(default=993, ge=1, le=65535)
@@ -106,6 +118,18 @@ class MailboxIn(BaseModel):
     ramp_up_enabled: bool = True
     ramp_start_limit: int = Field(default=5, ge=1, le=500)
     warmup_enabled: bool = False
+
+    @model_validator(mode="after")
+    def servers_for_a_password(self) -> Self:
+        if self.auth_method == AuthMethod.PASSWORD:
+            missing = [
+                name
+                for name in ("smtp_host", "smtp_port", "smtp_security", "smtp_password")
+                if getattr(self, name) is None
+            ]
+            if missing:
+                raise ValueError(f"needed with a password: {', '.join(missing)}")
+        return self
 
 
 class MailboxUpdateIn(BaseModel):
@@ -135,6 +159,8 @@ def _out(db: DB, m: Mailbox, connection: CheckOut | None = None) -> MailboxOut:
         smtp_port=m.smtp_port,
         smtp_security=m.smtp_security,
         smtp_username=m.smtp_username,
+        auth_method=m.auth_method,
+        oauth_account=m.oauth_account,
         imap_host=m.imap_host,
         imap_port=m.imap_port,
         inbox_checked_at=m.inbox_checked_at,
@@ -175,6 +201,19 @@ def _delete_blocker(db: DB, m: Mailbox) -> str | None:
     return "mailbox_in_active_campaign" if in_live_campaign else None
 
 
+def google_servers(email: str) -> dict:
+    """Gmail's servers, signed in with a token (no password)."""
+    return {
+        "smtp_host": google_auth.SMTP_HOST,
+        "smtp_port": google_auth.SMTP_PORT,
+        "smtp_security": SmtpSecurity.SSL,
+        "smtp_username": email,
+        "smtp_password_encrypted": None,
+        "imap_host": google_auth.IMAP_HOST,
+        "imap_port": google_auth.IMAP_PORT,
+    }
+
+
 def _get(db: DB, mailbox_id: int) -> Mailbox:
     mailbox = db.get(Mailbox, mailbox_id)
     if mailbox is None:
@@ -201,16 +240,25 @@ def create_mailbox(body: MailboxIn, db: DB, user: EditorUser, actor: CurrentActo
     email = normalize_email(body.email)
     if db.scalar(select(Mailbox.id).where(Mailbox.email == email)) is not None:
         raise HTTPException(status.HTTP_409_CONFLICT, "mailbox_exists")
+    if body.auth_method == AuthMethod.GOOGLE_ADMIN:
+        if not google_auth.settings(db).admin_configured:
+            raise HTTPException(status.HTTP_400_BAD_REQUEST, "google_admin_not_set_up")
+        servers = google_servers(email)
+    else:
+        servers = {
+            "smtp_host": (body.smtp_host or "").strip(),
+            "smtp_port": body.smtp_port,
+            "smtp_security": body.smtp_security,
+            "smtp_username": (body.smtp_username or email).strip(),
+            "smtp_password_encrypted": encrypt(body.smtp_password or ""),
+            "imap_host": (body.imap_host or "").strip() or None,
+            "imap_port": body.imap_port,
+        }
     mailbox = Mailbox(
         email=email,
         display_name=body.display_name.strip(),
-        smtp_host=body.smtp_host.strip(),
-        smtp_port=body.smtp_port,
-        smtp_security=body.smtp_security,
-        smtp_username=body.smtp_username.strip(),
-        smtp_password_encrypted=encrypt(body.smtp_password),
-        imap_host=(body.imap_host or "").strip() or None,
-        imap_port=body.imap_port,
+        auth_method=body.auth_method,
+        **servers,
         daily_cap=body.daily_cap,
         ramp_up_enabled=body.ramp_up_enabled,
         ramp_start_date=now().date() if body.ramp_up_enabled else None,
@@ -269,6 +317,9 @@ def update_mailbox(
     password_changed = body.smtp_password is not None
     if password_changed:
         mailbox.smtp_password_encrypted = encrypt(body.smtp_password)
+        # A password (e.g. a Google App Password) replaces a Google sign-in.
+        mailbox.auth_method = AuthMethod.PASSWORD
+        mailbox.oauth_refresh_token_encrypted = mailbox.oauth_account = None
     if body.status == MailboxStatus.ACTIVE:
         # Reactivating only sticks if the connection test below passes.
         mailbox.status = before["status"] if before["status"] != MailboxStatus.PAUSED else MailboxStatus.ERROR
