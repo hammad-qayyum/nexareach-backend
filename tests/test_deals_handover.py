@@ -175,10 +175,18 @@ def test_try_it_and_rules_editor(client, admin, db, make_user, login):
         client.put("/api/scoring/thresholds", json={"auto_threshold": 40, "review_threshold": 40}).status_code
         == 400
     )
-    # Members may try it, but not change rules or cut-offs.
+    # Members manage it too (Settings → Integrations); viewers only look.
     make_user("member@fastnexa.com", role=Role.MEMBER)
     login("member@fastnexa.com")
     assert client.post("/api/scoring/try", json={"text": "hi", "sender": ""}).status_code == 200
+    assert client.get("/api/scoring/rules").status_code == 200
+    assert (
+        client.put("/api/scoring/thresholds", json={"auto_threshold": 90, "review_threshold": 40}).status_code
+        == 200
+    )
+    make_user("viewer@fastnexa.com", role=Role.VIEWER)
+    client.post("/api/auth/logout")
+    login("viewer@fastnexa.com")
     assert client.get("/api/scoring/rules").status_code == 403
     assert (
         client.put("/api/scoring/thresholds", json={"auto_threshold": 90, "review_threshold": 40}).status_code

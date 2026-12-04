@@ -496,8 +496,15 @@ def test_settings_are_for_admins_and_the_secret_is_write_only(client, admin, db,
     assert fake.calls("/services")[-1].url.params["test"] == "1"
     assert client.get("/api/deals/status").json()["test_mode"] is True
 
+    # Members manage the integration too; viewers can't.
     make_user("member@fastnexa.com", role=Role.MEMBER)
     login("member@fastnexa.com")
+    assert client.get("/api/settings/deals").status_code == 200
+    assert client.get("/api/deals/status").status_code == 200
+    assert client.put("/api/settings/deals", json={"url": URL}).status_code == 200
+    make_user("viewer@fastnexa.com", role=Role.VIEWER)
+    client.post("/api/auth/logout")
+    login("viewer@fastnexa.com")
     assert client.get("/api/settings/deals").status_code == 403
     assert client.put("/api/settings/deals", json={"url": URL}).status_code == 403
     assert client.get("/api/deals/status").status_code == 403

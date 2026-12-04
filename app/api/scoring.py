@@ -8,7 +8,7 @@ from fastapi import APIRouter, HTTPException, status
 from pydantic import BaseModel, Field
 from sqlalchemy import func, select
 
-from app.api.deps import DB, AdminUser, CurrentActor, EditorUser
+from app.api.deps import DB, CurrentActor, EditorUser
 from app.models import ScoreRule
 from app.services import reply_scores, scoring
 from app.services.app_settings import set_json
@@ -101,13 +101,13 @@ def _save(db: DB, value: ScoreSettingsIO, user_id: int, actor: CurrentActor, act
 
 
 @router.get("/settings", response_model=ScoreSettingsIO)
-def read_score_settings(db: DB, _: AdminUser) -> ScoreSettingsIO:
+def read_score_settings(db: DB, _: EditorUser) -> ScoreSettingsIO:
     return _settings_out(db)
 
 
 @router.put("/settings", response_model=ScoreSettingsIO)
 def update_score_settings(
-    body: ScoreSettingsIO, db: DB, admin: AdminUser, actor: CurrentActor
+    body: ScoreSettingsIO, db: DB, admin: EditorUser, actor: CurrentActor
 ) -> ScoreSettingsIO:
     if _save(db, body, admin.id, actor, "settings.score_updated"):
         # Switched on: earlier replies get a score to look at (never the review list or a handover).
@@ -116,7 +116,7 @@ def update_score_settings(
 
 
 @router.put("/thresholds", response_model=ScoreSettingsIO)
-def update_thresholds(body: ThresholdsIn, db: DB, admin: AdminUser, actor: CurrentActor) -> ScoreSettingsIO:
+def update_thresholds(body: ThresholdsIn, db: DB, admin: EditorUser, actor: CurrentActor) -> ScoreSettingsIO:
     current = _settings_out(db)
     _save(
         db,
@@ -166,12 +166,12 @@ def _check(body: RuleIn) -> dict:
 
 
 @router.get("/rules", response_model=list[RuleOut])
-def list_rules(db: DB, _: AdminUser) -> list[RuleOut]:
+def list_rules(db: DB, _: EditorUser) -> list[RuleOut]:
     return [_rule_out(r) for r in db.scalars(select(ScoreRule).order_by(ScoreRule.position, ScoreRule.id))]
 
 
 @router.post("/rules", response_model=RuleOut, status_code=status.HTTP_201_CREATED)
-def create_rule(body: RuleIn, db: DB, _: AdminUser, actor: CurrentActor) -> RuleOut:
+def create_rule(body: RuleIn, db: DB, _: EditorUser, actor: CurrentActor) -> RuleOut:
     values = _check(body)
     position = body.position
     if position is None:
@@ -199,7 +199,7 @@ def _get_rule(db: DB, rule_id: int) -> ScoreRule:
 
 
 @router.put("/rules/{rule_id}", response_model=RuleOut)
-def update_rule(rule_id: int, body: RuleIn, db: DB, _: AdminUser, actor: CurrentActor) -> RuleOut:
+def update_rule(rule_id: int, body: RuleIn, db: DB, _: EditorUser, actor: CurrentActor) -> RuleOut:
     rule = _get_rule(db, rule_id)
     before = snapshot(rule, RULE_FIELDS)
     for field, value in _check(body).items():
@@ -222,7 +222,7 @@ def update_rule(rule_id: int, body: RuleIn, db: DB, _: AdminUser, actor: Current
 
 
 @router.delete("/rules/{rule_id}", status_code=status.HTTP_204_NO_CONTENT)
-def delete_rule(rule_id: int, db: DB, _: AdminUser, actor: CurrentActor) -> None:
+def delete_rule(rule_id: int, db: DB, _: EditorUser, actor: CurrentActor) -> None:
     rule = _get_rule(db, rule_id)
     log_activity(
         db,
