@@ -9,6 +9,7 @@ from app.api import (
     dnc,
     drafts,
     duplicates,
+    google,
     groups,
     health,
     leads,
@@ -71,5 +72,6 @@ for router in (
     deals.router,
     scoring.router,
     drafts.router,
+    google.router,
 ):
     app.include_router(router, prefix="/api")

@@ -51,7 +51,7 @@ from app.models.lead import (
     LeadGroup,
     lead_group_members,
 )
-from app.models.mailbox import Mailbox, MailboxStatus, SmtpSecurity
+from app.models.mailbox import AuthMethod, Mailbox, MailboxStatus, SmtpSecurity
 from app.models.quick_reply import QuickReply
 from app.models.reply import AnswerStatus, Reply, ReplyAnswer, ReplyKind, ScoreRule
 from app.models.setting import Setting
@@ -100,6 +100,7 @@ __all__ = [
     "LeadDuplicate",
     "LeadGroup",
     "LoginAttempt",
+    "AuthMethod",
     "Mailbox",
     "MailboxStatus",
     "QuickReply",

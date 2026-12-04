@@ -38,6 +38,9 @@ log = logging.getLogger(__name__)
 
 SETTINGS_KEY = "deliverability.checks"  # {"dkim_selector": "default", "spamhaus_key_encrypted": ...}
 DEFAULT_DKIM_SELECTOR = "default"  # what cPanel uses
+# Also tried for every domain, so mailboxes on other hosts aren't flagged for a key that is there: Google
+# Workspace ("google") and Microsoft 365 ("selector1", "selector2").
+COMMON_DKIM_SELECTORS = ("default", "google", "selector1", "selector2")
 DNS_TIMEOUT = 5.0
 TLS_TIMEOUT = 30  # the same as sending; mail.fastnexa.com takes ~8 s to finish the handshake
 
@@ -180,6 +183,28 @@ def check_dkim(domain: str, selector: str, lookup: Lookup) -> Result:
             HealthKind.DKIM, domain, HealthStatus.FAIL, f"The DKIM key at {name} is empty (revoked)."
         )
     return Result(HealthKind.DKIM, domain, HealthStatus.OK, f"Key found at {name}", {"selector": selector})
+
+
+def check_dkim_any(domain: str, selectors: list[str], lookup: Lookup) -> Result:
+    """OK if a key is found under any of these selectors (the one in Settings first, then the common ones)."""
+    tried: list[str] = []
+    revoked: Result | None = None
+    for selector in dict.fromkeys([*selectors, *COMMON_DKIM_SELECTORS]):
+        result = check_dkim(domain, selector, lookup)
+        if result.status == HealthStatus.OK:
+            return result
+        if "revoked" in result.detail and revoked is None:
+            revoked = result
+        tried.append(selector)
+    if revoked is not None:
+        return revoked
+    return Result(
+        HealthKind.DKIM,
+        domain,
+        HealthStatus.FAIL,
+        f"No DKIM key for {domain} (looked for the selectors {', '.join(tried)}): emails aren't signed, or "
+        "they use another selector (set it in Settings).",
+    )
 
 
 def check_dmarc(domain: str, lookup: Lookup) -> Result:
@@ -367,7 +392,7 @@ def run(
         checks = [
             _safe(HealthKind.MX, domain, lambda d=domain: check_mx(d, lookup)),
             _safe(HealthKind.SPF, domain, lambda d=domain: check_spf(d, lookup)),
-            _safe(HealthKind.DKIM, domain, lambda d=domain: check_dkim(d, selector, lookup)),
+            _safe(HealthKind.DKIM, domain, lambda d=domain: check_dkim_any(d, [selector], lookup)),
             _safe(HealthKind.DMARC, domain, lambda d=domain: check_dmarc(d, lookup)),
         ]
         results += checks

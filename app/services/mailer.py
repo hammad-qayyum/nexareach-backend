@@ -16,7 +16,8 @@ import certifi
 
 from app.core.config import get_settings
 from app.core.crypto import decrypt
-from app.models import Mailbox, SmtpSecurity
+from app.models import AuthMethod, Mailbox, SmtpSecurity
+from app.services import google_auth
 
 TIMEOUT_SECONDS = 30
 
@@ -55,6 +56,39 @@ def development_block(mailbox: Mailbox) -> str | None:
     )
 
 
+GOOGLE_SMTP_HOSTS = frozenset({"smtp.gmail.com", "smtp.googlemail.com"})
+
+
+def _method(account: object) -> AuthMethod:
+    """Warm-up helpers and the DMARC reports mailbox have no auth_method: they always use a password."""
+    return AuthMethod(getattr(account, "auth_method", None) or AuthMethod.PASSWORD)
+
+
+def uses_google_token(account: object) -> bool:
+    return _method(account) in (AuthMethod.GOOGLE_OAUTH, AuthMethod.GOOGLE_ADMIN)
+
+
+def saves_sent_itself(mailbox: Mailbox) -> bool:
+    """Gmail / Google Workspace put every email sent through them in Sent Mail already: adding our own copy
+    would show each one twice."""
+    return uses_google_token(mailbox) or mailbox.smtp_host.strip().lower() in GOOGLE_SMTP_HOSTS
+
+
+def _google_token(account: Mailbox) -> str:
+    try:
+        return google_auth.access_token(account)
+    except google_auth.GoogleAuthError as e:
+        if e.permanent:
+            raise AuthFailed(str(e)) from e
+        raise SendFailed(str(e), temporary=True) from e
+
+
+def _smtp_xoauth2(conn: smtplib.SMTP, mailbox: Mailbox) -> None:
+    auth = google_auth.xoauth2(mailbox.email, _google_token(mailbox))
+    # The first call gives the sign-in; if Google refuses it sends a JSON challenge, answered with nothing.
+    conn.auth("XOAUTH2", lambda challenge=None: auth if challenge is None else "", initial_response_ok=True)
+
+
 def _connect(mailbox: Mailbox) -> smtplib.SMTP:
     # Mozilla's CA list from certifi, so TLS checks don't depend on the machine's own store
     # (python.org builds on macOS ship without one).
@@ -73,10 +107,18 @@ def _connect(mailbox: Mailbox) -> smtplib.SMTP:
     # Mailpit (security NONE) may not offer AUTH at all; real servers always do.
     if mailbox.smtp_security != SmtpSecurity.NONE or conn.has_extn("auth"):
         try:
-            conn.login(mailbox.smtp_username, decrypt(mailbox.smtp_password_encrypted))
+            if uses_google_token(mailbox):
+                _smtp_xoauth2(conn, mailbox)
+            else:
+                conn.login(mailbox.smtp_username, decrypt(mailbox.smtp_password_encrypted or ""))
         except smtplib.SMTPAuthenticationError as e:
             conn.close()
+            if uses_google_token(mailbox):
+                google_auth.forget(mailbox.email)  # the next try fetches a fresh token
             raise AuthFailed(_reply(e.smtp_code, e.smtp_error)) from e
+        except (AuthFailed, SendFailed):
+            conn.close()
+            raise
     return conn
 
 
@@ -192,11 +234,23 @@ def _imap(mailbox: Mailbox) -> imaplib.IMAP4:
     """Signed in to the account's IMAP. Works for a Mailbox or a WarmupHelper (same field names)."""
     if not mailbox.imap_host:
         raise SentCopyFailed("No incoming mail (IMAP) server is set for this mailbox.")
+    if uses_google_token(mailbox):
+        try:
+            token = google_auth.access_token(mailbox)
+        except google_auth.GoogleAuthError as e:
+            raise SentCopyFailed(str(e), temporary=not e.permanent) from e
     conn = _imap_connection(mailbox.imap_host, mailbox.imap_port)
     try:
-        conn.login(mailbox.smtp_username, decrypt(mailbox.smtp_password_encrypted))
+        if uses_google_token(mailbox):
+            auth = google_auth.xoauth2(mailbox.email, token).encode()
+            conn.authenticate("XOAUTH2", lambda _challenge: auth)
+        else:
+            conn.login(mailbox.smtp_username, decrypt(mailbox.smtp_password_encrypted or ""))
     except imaplib.IMAP4.error as e:
         conn.logout()
+        if uses_google_token(mailbox):
+            google_auth.forget(mailbox.email)
+            raise SentCopyFailed(f"Google refused the sign-in to read the mailbox ({e}).") from e
         raise SentCopyFailed(f"The IMAP server rejected the username or password ({e}).") from e
     return conn
 

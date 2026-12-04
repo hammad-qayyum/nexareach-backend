@@ -14,6 +14,14 @@ class SmtpSecurity(enum.StrEnum):
     NONE = "NONE"
 
 
+class AuthMethod(enum.StrEnum):
+    """How NexaReach signs in to the mailbox's SMTP and IMAP."""
+
+    PASSWORD = "PASSWORD"  # noqa: S105 (a method name) the mailbox password (webmail / cPanel) or a Google App Password
+    GOOGLE_OAUTH = "GOOGLE_OAUTH"  # "Connect with Google": a refresh token the person granted
+    GOOGLE_ADMIN = "GOOGLE_ADMIN"  # the Workspace admin's service account (domain-wide delegation)
+
+
 class MailboxStatus(enum.StrEnum):
     ACTIVE = "ACTIVE"
     PAUSED = "PAUSED"
@@ -32,7 +40,14 @@ class Mailbox(TimestampMixin, Base):
     smtp_port: Mapped[int] = mapped_column(Integer)
     smtp_security: Mapped[SmtpSecurity] = mapped_column(str_enum(SmtpSecurity, "smtp_security"))
     smtp_username: Mapped[str] = mapped_column(String(320))
-    smtp_password_encrypted: Mapped[str] = mapped_column(String(1000))
+    # Only for AuthMethod.PASSWORD; Google sign-ins keep no password.
+    smtp_password_encrypted: Mapped[str | None] = mapped_column(String(1000))
+    auth_method: Mapped[AuthMethod] = mapped_column(
+        str_enum(AuthMethod, "mailbox_auth_method"), default=AuthMethod.PASSWORD, server_default="PASSWORD"
+    )
+    # GOOGLE_OAUTH: the refresh token (encrypted) and the Google account that granted it.
+    oauth_refresh_token_encrypted: Mapped[str | None] = mapped_column(String(2000))
+    oauth_account: Mapped[str | None] = mapped_column(String(320))
     # Incoming mail (IMAP, always SSL), used to save a copy of each sent email in the Sent folder.
     # Same username and password as SMTP (true for cPanel). No host = no Sent copy.
     imap_host: Mapped[str | None] = mapped_column(String(255))

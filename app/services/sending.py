@@ -858,6 +858,10 @@ def _save_sent_copy(
     db: Session, mailbox: Mailbox, record: CampaignRecipient | FollowUpEmail, msg: EmailMessage
 ) -> None:
     """Best effort, after the send is safely recorded: a failure here never affects the send."""
+    if mailer.saves_sent_itself(mailbox):
+        record.sent_copy_saved = True  # Gmail filed it in Sent Mail itself
+        db.commit()
+        return
     try:
         mailbox.sent_folder = mailer.save_sent_copy(mailbox, msg)
         record.sent_copy_saved = True
