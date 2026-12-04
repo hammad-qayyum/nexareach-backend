@@ -189,8 +189,14 @@ def check_dkim_any(domain: str, selectors: list[str], lookup: Lookup) -> Result:
     """OK if a key is found under any of these selectors (the one in Settings first, then the common ones)."""
     tried: list[str] = []
     revoked: Result | None = None
+    failed: LookupFailed | None = None
     for selector in dict.fromkeys([*selectors, *COMMON_DKIM_SELECTORS]):
-        result = check_dkim(domain, selector, lookup)
+        try:
+            result = check_dkim(domain, selector, lookup)
+        except LookupFailed as e:
+            # One name not answering (a slow or strict DNS server) mustn't hide a key found under another.
+            failed = failed or e
+            continue
         if result.status == HealthStatus.OK:
             return result
         if "revoked" in result.detail and revoked is None:
@@ -198,6 +204,8 @@ def check_dkim_any(domain: str, selectors: list[str], lookup: Lookup) -> Result:
         tried.append(selector)
     if revoked is not None:
         return revoked
+    if failed is not None:
+        raise failed  # couldn't look everywhere: "unknown", not "missing"
     return Result(
         HealthKind.DKIM,
         domain,
