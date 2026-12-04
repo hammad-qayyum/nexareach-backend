@@ -394,3 +394,18 @@ def test_mail_access_left_unticked_is_refused_clearly(client, db, google, oauth_
     _, back = _connect(client, google, scope="openid https://www.googleapis.com/auth/userinfo.email")
     assert back["google_error"] == ["google_mail_not_allowed"]
     assert db.scalar(select(func.count()).select_from(Mailbox)) == 0
+
+
+def test_a_dns_name_not_answering_doesnt_hide_the_key_elsewhere():
+    def lookup(name, kind):
+        if name.startswith("default."):
+            raise domain_health.LookupFailed("SERVFAIL")
+        return ["v=DKIM1; p=MIIB"] if name.startswith("google.") else []
+
+    assert domain_health.check_dkim_any("fastnexa.us", ["default"], lookup).status == "OK"
+
+    def nothing_answers(name, kind):
+        raise domain_health.LookupFailed("timeout")
+
+    with pytest.raises(domain_health.LookupFailed):  # unknown, so an existing alert isn't changed
+        domain_health.check_dkim_any("fastnexa.us", ["default"], nothing_answers)
