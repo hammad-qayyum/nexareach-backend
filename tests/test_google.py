@@ -9,9 +9,10 @@ import httpx
 import pytest
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
+from sqlalchemy import func, select
 
 from app.core.config import get_settings
-from app.models import AuthMethod, Mailbox, SmtpSecurity
+from app.models import AuthMethod, Mailbox, Role, SmtpSecurity
 from app.services import domain_health, google_auth, mailer, sending
 from tests.test_campaigns import MAILBOX
 
@@ -94,14 +95,17 @@ def test_settings_keep_secrets_hidden_and_check_the_key_file(client, admin, db):
 @pytest.mark.parametrize(
     ("base", "problem"),
     [
-        ("http://localhost:3000", None),  # a test copy on this computer
+        ("https://localhost:3000", "google_oauth_localhost"),
         ("https://outreach.fastnexa.com", None),
         ("http://154.57.211.128:9443", "google_oauth_needs_domain"),
         ("http://outreach.fastnexa.com", "google_oauth_needs_https"),
+        # On the real server, localhost would send people back to their own computer.
+        ("http://localhost:9443", "google_oauth_localhost"),
     ],
 )
 def test_connect_with_google_needs_a_proper_web_address(client, oauth_set_up, monkeypatch, base, problem):
     monkeypatch.setattr(get_settings(), "app_base_url", base)
+    monkeypatch.setattr(get_settings(), "app_env", "production")
     assert client.get("/api/google/status").json()["oauth_problem"] == problem
     r = client.post("/api/google/connect", json={})
     assert (r.status_code == 200) if problem is None else (r.json()["detail"] == problem)
@@ -116,12 +120,17 @@ def test_status_says_when_nothing_is_set_up(client, admin):
     assert client.post("/api/google/connect", json={}).json()["detail"] == "google_oauth_not_set_up"
 
 
-def _connect(client, google, email="sarah@fastnexa.us", mailbox_id=None, refresh="1//refresh"):
+MAIL_AND_PROFILE = "https://mail.google.com/ openid https://www.googleapis.com/auth/userinfo.email"
+
+
+def _connect(
+    client, google, email="sarah@fastnexa.us", mailbox_id=None, refresh="1//refresh", scope=MAIL_AND_PROFILE
+):
     url = client.post("/api/google/connect", json={"mailbox_id": mailbox_id}).json()["url"]
     query = parse_qs(urlparse(url).query)
     google.answer = (
         200,
-        {"access_token": "ya29.a", "expires_in": 3599, "id_token": _id_token(email)}
+        {"access_token": "ya29.a", "expires_in": 3599, "id_token": _id_token(email), "scope": scope}
         | ({"refresh_token": refresh} if refresh else {}),
     )
     r = client.get(
@@ -356,3 +365,32 @@ def test_an_app_password_mailbox_can_switch_to_the_admin_connection(client, db, 
     assert r["auth_method"] == "GOOGLE_ADMIN" and r["connection"]["ok"] is True  # tested straight away
     mailbox = db.get(Mailbox, mailbox_id)
     assert mailbox.smtp_password_encrypted is None and mailbox.imap_host == "imap.gmail.com"
+
+
+def test_members_set_up_google_and_viewers_cannot(client, admin, make_user, login):
+    make_user("member@fastnexa.com", role=Role.MEMBER)
+    make_user("viewer@fastnexa.com", role=Role.VIEWER)
+    client.post("/api/auth/logout")
+    login("member@fastnexa.com")
+    assert (
+        client.put("/api/google/settings", json={"client_id": "cid", "client_secret": "s"}).status_code == 200
+    )
+    assert client.get("/api/google/settings").json()["client_secret_set"] is True
+    client.post("/api/auth/logout")
+    login("viewer@fastnexa.com")
+    assert client.get("/api/google/settings").status_code == 403
+    assert client.put("/api/google/settings", json={"client_id": "x"}).status_code == 403
+    assert client.get("/api/google/status").status_code == 200  # everyone may see what's ready
+
+
+def test_a_test_copy_on_a_laptop_may_use_localhost(client, oauth_set_up, monkeypatch):
+    monkeypatch.setattr(get_settings(), "app_base_url", "http://localhost:3000")
+    monkeypatch.setattr(get_settings(), "app_env", "development")
+    assert client.get("/api/google/status").json()["oauth_problem"] is None
+
+
+def test_mail_access_left_unticked_is_refused_clearly(client, db, google, oauth_set_up):
+    """Google's consent screen lets people untick the mail permission: then nothing could be sent."""
+    _, back = _connect(client, google, scope="openid https://www.googleapis.com/auth/userinfo.email")
+    assert back["google_error"] == ["google_mail_not_allowed"]
+    assert db.scalar(select(func.count()).select_from(Mailbox)) == 0

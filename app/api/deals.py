@@ -7,7 +7,7 @@ from urllib.parse import urlparse
 from fastapi import APIRouter, BackgroundTasks, HTTPException, status
 from pydantic import BaseModel, Field
 
-from app.api.deps import DB, AdminUser, CurrentActor, CurrentUser
+from app.api.deps import DB, CurrentActor, CurrentUser, EditorUser
 from app.core.config import get_settings
 from app.core.crypto import encrypt
 from app.services import deals, deals_events, deals_handover, deals_optouts
@@ -111,13 +111,13 @@ def _clean_url(url: str) -> str:
 
 
 @settings_router.get("", response_model=DealsSettingsOut)
-def read_deals_settings(db: DB, _: AdminUser) -> DealsSettingsOut:
+def read_deals_settings(db: DB, _: EditorUser) -> DealsSettingsOut:
     return _out(db)
 
 
 @settings_router.put("", response_model=DealsSettingsOut)
 def update_deals_settings(
-    body: DealsSettingsIn, db: DB, admin: AdminUser, actor: CurrentActor, background: BackgroundTasks
+    body: DealsSettingsIn, db: DB, admin: EditorUser, actor: CurrentActor, background: BackgroundTasks
 ) -> DealsSettingsOut:
     before = get_json(db, deals.SETTINGS_KEY)
     secret = (body.secret or "").strip()
@@ -168,7 +168,7 @@ def update_deals_settings(
 
 
 @settings_router.post("/test", response_model=TestOut)
-def test_deals_connection(db: DB, _: AdminUser) -> TestOut:
+def test_deals_connection(db: DB, _: EditorUser) -> TestOut:
     """Calls Deals' service list in test mode: proves the address, the secret and the clock are right."""
     try:
         answer = deals.client(db, test=True).get("/services")
@@ -179,7 +179,7 @@ def test_deals_connection(db: DB, _: AdminUser) -> TestOut:
 
 
 @router.get("/status", response_model=DealsStatusOut)
-def deals_status(db: DB, _: AdminUser) -> DealsStatusOut:
+def deals_status(db: DB, _: EditorUser) -> DealsStatusOut:
     s = deals.status(db, datetime.now(UTC))
     return DealsStatusOut(
         blocklist=SyncStateOut(**s["blocklist"]),
@@ -192,7 +192,7 @@ def deals_status(db: DB, _: AdminUser) -> DealsStatusOut:
 
 
 @router.post("/blocklist/sync", response_model=TestOut)
-def sync_blocklist_now(db: DB, _: AdminUser, actor: CurrentActor) -> TestOut:
+def sync_blocklist_now(db: DB, _: EditorUser, actor: CurrentActor) -> TestOut:
     """Fetch Deals' whole do-not-email list now instead of waiting for the worker."""
     if not deals.settings(db).secret:
         return TestOut(ok=False, detail="Save the Deals secret first.")

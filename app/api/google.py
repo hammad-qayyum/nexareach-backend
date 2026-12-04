@@ -10,7 +10,7 @@ from fastapi.responses import RedirectResponse
 from pydantic import BaseModel, EmailStr, Field
 from sqlalchemy import select
 
-from app.api.deps import DB, AdminUser, CurrentActor, CurrentUser, EditorUser
+from app.api.deps import DB, CurrentActor, CurrentUser, EditorUser
 from app.api.mailboxes import AUDIT_FIELDS, _test_and_set_status, google_servers
 from app.core.config import get_settings
 from app.core.crypto import decrypt, encrypt
@@ -101,13 +101,13 @@ def google_status(db: DB, _: CurrentUser) -> GoogleStatusOut:
 
 
 @router.get("/settings", response_model=GoogleSettingsOut)
-def get_google_settings(db: DB, _: AdminUser) -> GoogleSettingsOut:
+def get_google_settings(db: DB, _: EditorUser) -> GoogleSettingsOut:
     return _settings_out(db)
 
 
 @router.put("/settings", response_model=GoogleSettingsOut)
 def update_google_settings(
-    body: GoogleSettingsIn, db: DB, admin: AdminUser, actor: CurrentActor
+    body: GoogleSettingsIn, db: DB, admin: EditorUser, actor: CurrentActor
 ) -> GoogleSettingsOut:
     account = None
     if body.service_account_json and body.service_account_json.strip():
@@ -142,7 +142,7 @@ def update_google_settings(
 
 
 @router.post("/settings/test", response_model=TestOut)
-def test_admin_connection(body: AdminTestIn, db: DB, _: AdminUser) -> TestOut:
+def test_admin_connection(body: AdminTestIn, db: DB, _: EditorUser) -> TestOut:
     """Ask Google for a token as this mailbox: proves the admin allowed NexaReach for it."""
     google = google_auth.settings(db)
     if not google.service_account:
@@ -203,6 +203,9 @@ def callback(
         got = google_auth.exchange_code(google, code)
     except google_auth.GoogleAuthError as e:
         return _back(google_error="google_failed", detail=str(e))
+    if google_auth.MAIL_SCOPE not in got.scopes:
+        # The mail box on Google's consent screen was left unticked: nothing could be sent or read.
+        return _back(google_error="google_mail_not_allowed")
 
     if mailbox_id is not None:
         mailbox = db.get(Mailbox, mailbox_id)

@@ -151,8 +151,10 @@ def oauth_problem(google: GoogleSettings) -> str | None:
     if not google.oauth_configured:
         return "google_oauth_not_set_up"
     host = urlparse(redirect_uri()).hostname or ""
-    if host in ("localhost", "127.0.0.1"):
-        return None  # Google allows http for a test copy on this computer
+    if host in ("localhost", "127.0.0.1", "::1"):
+        # Google allows http://localhost, which is right for a test copy on a laptop. On the real server it
+        # would send people back to their own computer, so APP_BASE_URL must be the address they use.
+        return None if get_settings().is_test_copy else "google_oauth_localhost"
     try:
         ip_address(host)
         return "google_oauth_needs_domain"  # Google refuses to send people back to a bare IP address
@@ -252,6 +254,8 @@ def _explain(error: str, detail: str) -> str:
 
 @dataclass(frozen=True)
 class Connected:
+    # The permissions Google actually gave (people can untick the mail one on Google's consent screen).
+    scopes: frozenset[str]
     email: str
     name: str | None
     refresh_token: str | None
@@ -275,6 +279,7 @@ def exchange_code(google: GoogleSettings, code: str) -> Connected:
     if not email or claims.get("email_verified") is False:
         raise GoogleAuthError("Google didn't say which address was connected.", permanent=True)
     return Connected(
+        scopes=frozenset(str(body.get("scope") or "").split()),
         email=email,
         name=str(claims.get("name") or "").strip() or None,
         refresh_token=body.get("refresh_token"),
