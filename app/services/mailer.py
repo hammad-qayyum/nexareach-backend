@@ -270,7 +270,10 @@ def _list_folders(conn: imaplib.IMAP4) -> list[tuple[str, str, str]]:
 
 
 def _find_sent_folder(conn: imaplib.IMAP4) -> str:
-    folders = [(flags, name) for flags, _, name in _list_folders(conn)]
+    """The mailbox's Sent folder; created if it has none yet (a new cPanel mailbox nobody has sent from in
+    webmail may not have one)."""
+    listed = _list_folders(conn)
+    folders = [(flags, name) for flags, _, name in listed]
     for flags, name in folders:
         if "\\Sent" in flags:
             return name
@@ -278,7 +281,44 @@ def _find_sent_folder(conn: imaplib.IMAP4) -> str:
     for candidate in SENT_NAMES:
         if candidate in names:
             return candidate
-    raise SentCopyFailed("No Sent folder found in this mailbox.")
+    return _create_sent_folder(conn, listed)
+
+
+def _create_sent_folder(conn: imaplib.IMAP4, listed: list[tuple[str, str, str]]) -> str:
+    # cPanel (Dovecot) keeps folders under "INBOX." and may refuse others; most servers want "Sent".
+    sep = next((s for _, s, n in listed if n.upper() == "INBOX" and s), ".")
+    nested = any(n.upper().startswith(f"INBOX{sep}") for _, _, n in listed)
+    candidates = [f"INBOX{sep}Sent", "Sent"] if nested else ["Sent", f"INBOX{sep}Sent"]
+    answers = []
+    for candidate in candidates:
+        status, data = conn.create(_quote(candidate))
+        if status == "OK":
+            with contextlib.suppress(Exception):
+                conn.subscribe(_quote(candidate))  # so mail apps show it too
+            return candidate
+        answers.append(f"{candidate}: {data!r}")
+    raise SentCopyFailed(f"The mailbox has no Sent folder, and creating one failed ({'; '.join(answers)}).")
+
+
+def sent_copy_reason(error: Exception | str) -> str:
+    """Why a Sent copy failed, in plain words with what to do (shown on the email and the Mailboxes page)."""
+    text = str(error)
+    lower = text.lower()
+    if "quota" in lower:
+        return (
+            "The mailbox is full (it reached its storage limit). In cPanel: Email Accounts → Manage → raise "
+            f"Storage. ({text})"
+        )
+    if "rejected the username or password" in lower:
+        return f"{text} Type the mailbox password again with Edit on the Mailboxes page."
+    if "timed out" in lower or "couldn't connect" in lower:
+        return (
+            f"{text} Usually a passing problem; if it keeps happening, cPanel may be blocking this "
+            "server's IP (cPHulk)."
+        )
+    if "no sent folder" in lower:
+        return f"{text} Create a folder called Sent in webmail."
+    return text
 
 
 def check_imap(mailbox: Mailbox) -> str:

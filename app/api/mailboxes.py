@@ -70,6 +70,9 @@ class MailboxOut(BaseModel):
     imap_host: str | None
     imap_port: int
     sent_folder: str | None
+    # Why the last Sent copy couldn't be saved, in plain words, and when (None while copies are saved).
+    sent_copy_error: str | None = None
+    sent_copy_error_at: datetime | None = None
     # Reply checking (every 5 minutes, needs IMAP): when the inbox was last read, and what went wrong.
     inbox_checked_at: datetime | None
     inbox_error: str | None
@@ -166,6 +169,8 @@ def _out(db: DB, m: Mailbox, connection: CheckOut | None = None) -> MailboxOut:
         inbox_checked_at=m.inbox_checked_at,
         inbox_error=m.inbox_error,
         sent_folder=m.sent_folder,
+        sent_copy_error=m.sent_copy_error,
+        sent_copy_error_at=m.sent_copy_error_at,
         daily_cap=m.daily_cap,
         daily_limit_today=warmup.daily_limit(m, now().date()),
         ramp_up_enabled=m.ramp_up_enabled,
@@ -443,10 +448,13 @@ def _test_and_set_status(db: DB, mailbox: Mailbox, actor: CurrentActor) -> Check
     if result.ok and mailbox.imap_host:
         try:
             mailbox.sent_folder, _ = _once_more_if_temporary(mailer.check_imap, mailbox)
+            mailbox.sent_copy_error = mailbox.sent_copy_error_at = None
             result.detail += f' Sent copies go to the "{mailbox.sent_folder}" folder.'
         except mailer.SentCopyFailed as e:
-            # Sending works, so the mailbox is usable; only the Sent copy is affected.
-            result.detail += f" But the Sent copy won't work: {e}"
+            # Sending works, so the mailbox is usable; only the Sent copy (and reading replies) is affected.
+            reason = mailer.sent_copy_reason(e)
+            mailbox.sent_copy_error, mailbox.sent_copy_error_at = reason[:1000], now()
+            result.detail += f" But the Sent copy won't work: {reason}"
 
     before = mailbox.status
     # Paused and archived mailboxes keep their status; only active/not-connected ones follow the test.
