@@ -277,6 +277,8 @@ class RecipientOut(BaseModel):
     body_sent: str | None
     html_sent: str | None
     sent_copy_saved: bool | None
+    # Why the Sent copy couldn't be saved, in plain words (only when sent_copy_saved is False).
+    sent_copy_error: str | None = None
     follow_ups_sent: int
     next_follow_up_at: datetime | None
     replied_at: datetime | None
@@ -979,6 +981,7 @@ def _recipient_out(
         body_sent=r.body_sent,
         html_sent=r.html_sent,
         sent_copy_saved=r.sent_copy_saved,
+        sent_copy_error=r.sent_copy_error,
         follow_ups_sent=r.follow_ups_sent,
         next_follow_up_at=r.next_follow_up_at,
         replied_at=r.replied_at,

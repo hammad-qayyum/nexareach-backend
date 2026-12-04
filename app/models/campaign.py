@@ -157,6 +157,8 @@ class CampaignRecipient(Base):
     html_sent: Mapped[str | None] = mapped_column(Text)
     # Copy in the mailbox's Sent folder: None = not attempted (no IMAP set up), True/False = result.
     sent_copy_saved: Mapped[bool | None] = mapped_column(Boolean)
+    # Why the Sent copy couldn't be saved, in plain words.
+    sent_copy_error: Mapped[str | None] = mapped_column(String(1000))
     # Follow-ups: how many went out, and when the next one is due (None = none planned).
     follow_ups_sent: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
     next_follow_up_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), index=True)
@@ -205,6 +207,7 @@ class FollowUpEmail(Base):
     subject_sent: Mapped[str | None] = mapped_column(String(998))
     body_sent: Mapped[str | None] = mapped_column(Text)
     sent_copy_saved: Mapped[bool | None] = mapped_column(Boolean)
+    sent_copy_error: Mapped[str | None] = mapped_column(String(1000))
     delivery_status: Mapped[str | None] = mapped_column(String(20))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(

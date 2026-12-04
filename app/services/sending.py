@@ -864,9 +864,12 @@ def _save_sent_copy(
         return
     try:
         mailbox.sent_folder = mailer.save_sent_copy(mailbox, msg)
-        record.sent_copy_saved = True
+        record.sent_copy_saved, record.sent_copy_error = True, None
+        mailbox.sent_copy_error = mailbox.sent_copy_error_at = None
     except mailer.SentCopyFailed as e:
-        record.sent_copy_saved = False
+        reason = mailer.sent_copy_reason(e)[:1000]
+        record.sent_copy_saved, record.sent_copy_error = False, reason
+        mailbox.sent_copy_error, mailbox.sent_copy_error_at = reason, now()
         log.warning("couldn't save a Sent copy: %s", e)
     db.commit()
 

@@ -52,8 +52,11 @@ class Mailbox(TimestampMixin, Base):
     # Same username and password as SMTP (true for cPanel). No host = no Sent copy.
     imap_host: Mapped[str | None] = mapped_column(String(255))
     imap_port: Mapped[int] = mapped_column(Integer, default=993, server_default="993")
-    # Found once with IMAP LIST (cPanel calls it "INBOX.Sent") and remembered.
+    # Found once with IMAP LIST (cPanel calls it "INBOX.Sent") and remembered; created if there is none.
     sent_folder: Mapped[str | None] = mapped_column(String(255))
+    # Why the last Sent copy couldn't be saved, in plain words (None once one is saved again).
+    sent_copy_error: Mapped[str | None] = mapped_column(String(1000))
+    sent_copy_error_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     # Reply checking (app.services.replies): where the last inbox check stopped, so each check only
     # reads new messages. A new UIDVALIDITY means the server renumbered the inbox: start again.
     inbox_uidvalidity: Mapped[int | None] = mapped_column(BigInteger)
