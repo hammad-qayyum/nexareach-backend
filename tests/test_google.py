@@ -344,3 +344,15 @@ def test_dkim_is_found_under_the_common_selectors():
         "acme.com", ["default"], lookup({"default._domainkey.acme.com": ["v=DKIM1; p="]})
     )
     assert revoked.status == "FAIL" and "revoked" in revoked.detail
+
+
+def test_an_app_password_mailbox_can_switch_to_the_admin_connection(client, db, google, admin):
+    app_password = {**MAILBOX, "email": "sarah@fastnexa.us", "smtp_host": "smtp.gmail.com"}
+    mailbox_id = client.post("/api/mailboxes", json=app_password).json()["id"]
+    refused = client.patch(f"/api/mailboxes/{mailbox_id}", json={"auth_method": "GOOGLE_ADMIN"})
+    assert refused.json()["detail"] == "google_admin_not_set_up"
+    client.put("/api/google/settings", json={"service_account_json": json.dumps(KEY_FILE)})
+    r = client.patch(f"/api/mailboxes/{mailbox_id}", json={"auth_method": "GOOGLE_ADMIN"}).json()
+    assert r["auth_method"] == "GOOGLE_ADMIN" and r["connection"]["ok"] is True  # tested straight away
+    mailbox = db.get(Mailbox, mailbox_id)
+    assert mailbox.smtp_password_encrypted is None and mailbox.imap_host == "imap.gmail.com"

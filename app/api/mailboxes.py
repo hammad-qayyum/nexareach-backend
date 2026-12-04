@@ -151,6 +151,9 @@ class MailboxUpdateIn(BaseModel):
     ramp_up_enabled: bool | None = None
     ramp_start_limit: int | None = Field(default=None, ge=1, le=500)
     warmup_enabled: bool | None = None
+    # Switch to the Google Workspace admin connection (no password). "Connect with Google" switches through
+    # /api/google/connect with this mailbox's id; typing a password switches back to PASSWORD.
+    auth_method: Literal[AuthMethod.GOOGLE_ADMIN] | None = None
 
 
 def _out(db: DB, m: Mailbox, connection: CheckOut | None = None) -> MailboxOut:
@@ -319,6 +322,16 @@ def update_mailbox(
         mailbox.ramp_start_date = now().date() if body.ramp_up_enabled else None
     if body.warmup_enabled is not None:
         mailbox.warmup_enabled = body.warmup_enabled
+    switched_to_admin = (
+        body.auth_method == AuthMethod.GOOGLE_ADMIN and mailbox.auth_method != AuthMethod.GOOGLE_ADMIN
+    )
+    if switched_to_admin:
+        if not google_auth.settings(db).admin_configured:
+            raise HTTPException(status.HTTP_400_BAD_REQUEST, "google_admin_not_set_up")
+        for field, value in google_servers(mailbox.email).items():
+            setattr(mailbox, field, value)
+        mailbox.auth_method = AuthMethod.GOOGLE_ADMIN
+        mailbox.oauth_refresh_token_encrypted = mailbox.oauth_account = None
     password_changed = body.smtp_password is not None
     if password_changed:
         mailbox.smtp_password_encrypted = encrypt(body.smtp_password)
@@ -337,9 +350,13 @@ def update_mailbox(
             db, actor, "mailbox.updated", entity_type="mailbox", entity_id=mailbox.id, before=old, after=new
         )
         db.commit()
-    connection_changed = password_changed or any(
-        before[f] != after[f]
-        for f in ("smtp_host", "smtp_port", "smtp_security", "smtp_username", "imap_host", "imap_port")
+    connection_changed = (
+        password_changed
+        or switched_to_admin
+        or any(
+            before[f] != after[f]
+            for f in ("smtp_host", "smtp_port", "smtp_security", "smtp_username", "imap_host", "imap_port")
+        )
     )
     result = None
     if connection_changed or body.status == MailboxStatus.ACTIVE:
