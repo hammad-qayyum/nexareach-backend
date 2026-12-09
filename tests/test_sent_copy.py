@@ -74,7 +74,10 @@ def test_reasons_in_plain_words():
 
 def test_the_reason_is_kept_on_the_email_and_the_mailbox(client, setup, db, monkeypatch):
     mailbox_id = setup["mailbox_id"]
-    client.patch(f"/api/mailboxes/{mailbox_id}", json={"imap_host": "mail.fastnexa.com"})
+    client.patch(
+        f"/api/mailboxes/{mailbox_id}",
+        json={"imap_host": "mail.fastnexa.com", "smtp_password": "app-password"},
+    )
     campaign = _campaign(client, setup)
     client.post(f"/api/campaigns/{campaign['id']}/start")
 
@@ -104,7 +107,10 @@ def test_the_connection_test_records_and_clears_the_reason(client, setup, db, mo
         raise mailer.SentCopyFailed("Couldn't connect to the IMAP server (timed out).")
 
     monkeypatch.setattr(mailer, "check_imap", timed_out)
-    client.patch(f"/api/mailboxes/{mailbox_id}", json={"imap_host": "mail.fastnexa.com"})
+    client.patch(
+        f"/api/mailboxes/{mailbox_id}",
+        json={"imap_host": "mail.fastnexa.com", "smtp_password": "app-password"},
+    )
     result = client.post(f"/api/mailboxes/{mailbox_id}/check").json()
     assert result["ok"] is True and "cPHulk" in result["detail"]
     assert "timed out" in db.get(Mailbox, mailbox_id).sent_copy_error

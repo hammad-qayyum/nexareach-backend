@@ -33,8 +33,12 @@ def record_attempt(db: Session, email: str, ip: str | None, kind: str, success: 
     db.add(LoginAttempt(email=normalize_email(email), ip=ip, kind=kind, success=success))
 
 
-def is_rate_limited(db: Session, email: str, ip: str | None) -> bool:
-    """True when this email or IP has too many recent failures (password or 2FA)."""
+def is_rate_limited(db: Session, email: str, ip: str | None, *, password_step: bool = False) -> bool:
+    """True when this email or IP has too many recent failures (password or 2FA).
+
+    At the password step an email's failures count per IP: otherwise anyone could lock a person (even the
+    only admin) out by typing wrong passwords for their email. The 2FA step (password already right) counts
+    them from everywhere."""
     s = get_settings()
     since = now() - timedelta(minutes=s.login_window_minutes)
     failures = (
@@ -42,7 +46,10 @@ def is_rate_limited(db: Session, email: str, ip: str | None) -> bool:
         .select_from(LoginAttempt)
         .where(LoginAttempt.success.is_(False), LoginAttempt.created_at >= since)
     )
-    by_email = db.scalar(failures.where(LoginAttempt.email == normalize_email(email)))
+    email_failures = failures.where(LoginAttempt.email == normalize_email(email))
+    if password_step and ip:
+        email_failures = email_failures.where(LoginAttempt.ip == ip)
+    by_email = db.scalar(email_failures)
     if by_email >= s.login_max_failures_per_email:
         return True
     if ip:

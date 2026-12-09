@@ -3,7 +3,8 @@
 Admins set it up in Settings → Google; anyone who adds mailboxes uses it on the Mailboxes page.
 """
 
-from urllib.parse import urlencode
+import json
+from urllib.parse import quote, urlencode
 
 from fastapi import APIRouter, HTTPException, status
 from fastapi.responses import RedirectResponse
@@ -173,10 +174,31 @@ def connect(body: ConnectIn, db: DB, user: EditorUser) -> ConnectOut:
     return ConnectOut(url=google_auth.authorize_url(google, state, hint))
 
 
+RESULT_COOKIE = "nexareach_google_result"
+# Free text (an error from Google, the account names) never goes in the address: anyone could make a link
+# with their own words in it and the page would show them as if NexaReach said so. It goes in a short-lived
+# cookie only this server can set; the address only carries fixed codes.
+_FREE_TEXT = ("detail", "expected", "got")
+
+
 def _back(**params: str | int) -> RedirectResponse:
     """Back to the Mailboxes page, which reads these and says what happened."""
-    base = get_settings().app_base_url.rstrip("/")
-    return RedirectResponse(f"{base}/mailboxes?{urlencode(params)}", status_code=status.HTTP_303_SEE_OTHER)
+    s = get_settings()
+    base = s.app_base_url.rstrip("/")
+    codes = {k: v for k, v in params.items() if k not in _FREE_TEXT}
+    text = {k: str(v)[:500] for k, v in params.items() if k in _FREE_TEXT}
+    response = RedirectResponse(f"{base}/mailboxes?{urlencode(codes)}", status_code=status.HTTP_303_SEE_OTHER)
+    if text:
+        response.set_cookie(
+            RESULT_COOKIE,
+            quote(json.dumps(text)),
+            max_age=120,
+            path="/",
+            secure=s.cookie_secure,
+            httponly=False,  # the page reads it once, then deletes it
+            samesite="lax",
+        )
+    return response
 
 
 @router.get("/callback")

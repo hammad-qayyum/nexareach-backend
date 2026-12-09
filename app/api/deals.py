@@ -10,6 +10,7 @@ from pydantic import BaseModel, Field
 from app.api.deps import DB, CurrentActor, CurrentUser, EditorUser
 from app.core.config import get_settings
 from app.core.crypto import encrypt
+from app.models import Role
 from app.services import deals, deals_events, deals_handover, deals_optouts
 from app.services.app_settings import get_json, set_json
 from app.services.audit import log_activity
@@ -117,7 +118,7 @@ def read_deals_settings(db: DB, _: EditorUser) -> DealsSettingsOut:
 
 @settings_router.put("", response_model=DealsSettingsOut)
 def update_deals_settings(
-    body: DealsSettingsIn, db: DB, admin: EditorUser, actor: CurrentActor, background: BackgroundTasks
+    body: DealsSettingsIn, db: DB, editor: EditorUser, actor: CurrentActor, background: BackgroundTasks
 ) -> DealsSettingsOut:
     before = get_json(db, deals.SETTINGS_KEY)
     secret = (body.secret or "").strip()
@@ -126,10 +127,18 @@ def update_deals_settings(
     )
     if switched_on and not secret and not before.get("secret_encrypted"):
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "deals_secret_required")
+    url = _clean_url(body.url)
+    url_changed = url != (before.get("url") or deals.DEFAULT_URL)
+    if url_changed and editor.role != Role.ADMIN:
+        # Another address decides who is on the do-not-email list and receives lead details: admins only.
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "deals_url_admins_only")
+    if url_changed and not secret and before.get("secret_encrypted"):
+        # The saved secret signs what we send: only ever to the address it was given for.
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "deals_secret_needed_for_new_url")
     now = datetime.now(UTC)
     value: dict[str, Any] = {
         **before,
-        "url": _clean_url(body.url),
+        "url": url,
         "blocklist_enabled": body.blocklist_enabled,
         "stale_minutes": body.stale_minutes,
         "optouts_enabled": body.optouts_enabled,
@@ -139,7 +148,7 @@ def update_deals_settings(
     if secret:
         value["secret_encrypted"] = encrypt(secret)
         value["secret_set_at"] = now.isoformat()
-    set_json(db, deals.SETTINGS_KEY, value, admin.id, secret=True)
+    set_json(db, deals.SETTINGS_KEY, value, editor.id, secret=True)
     shown = (
         "url",
         "blocklist_enabled",

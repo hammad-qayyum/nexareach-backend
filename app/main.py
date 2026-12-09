@@ -1,3 +1,5 @@
+import logging
+
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
@@ -24,6 +26,7 @@ from app.api import (
     users,
     warmup,
 )
+from app.core import crypto
 from app.core.config import get_settings
 from app.core.errors import init_error_tracking
 
@@ -31,8 +34,30 @@ SAFE_METHODS = {"GET", "HEAD", "OPTIONS"}
 CSRF_HEADER = "x-requested-with"
 
 init_error_tracking("api")
+log = logging.getLogger(__name__)
 
-_docs = get_settings().api_docs
+
+def _warn_about_unsafe_settings() -> None:
+    """Loud warnings in the API log when the live site runs with settings that weaken security."""
+    s = get_settings()
+    if s.is_test_copy:
+        return
+    try:
+        crypto.check_key()
+    except RuntimeError as e:
+        log.error("SECURITY: %s. Saved passwords and tokens can't be read or saved.", e)
+    if not s.app_base_url.startswith("https://"):
+        log.error("SECURITY: APP_BASE_URL is not https: passwords and the login cookie travel in clear.")
+    if not s.cookie_secure:
+        log.error("SECURITY: COOKIE_SECURE is off: the login cookie may be sent over plain http.")
+    if s.smtp_allow_plain:
+        log.error("SECURITY: SMTP_ALLOW_PLAIN is on in production; it is ignored here (test copies only).")
+
+
+_warn_about_unsafe_settings()
+
+# Interactive API docs only on test copies, never on the live site (even if API_DOCS is left on there).
+_docs = get_settings().api_docs and get_settings().is_test_copy
 app = FastAPI(
     title="FastNexa Outreach API",
     docs_url="/api/docs" if _docs else None,

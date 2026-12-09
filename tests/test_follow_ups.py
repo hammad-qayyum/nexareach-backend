@@ -26,7 +26,10 @@ FOLLOW_UPS = [
 def campaign(client, ready):
     """The ready campaign, with two follow-ups, one lead (Sara) and one mailbox with IMAP."""
     mailbox_id = ready["mailbox"]["id"]
-    client.patch(f"/api/mailboxes/{mailbox_id}", json={"imap_host": "mail.fastnexa.com"})
+    client.patch(
+        f"/api/mailboxes/{mailbox_id}",
+        json={"imap_host": "mail.fastnexa.com", "smtp_password": "app-password"},
+    )
     group_id = ready["import"]["group"]["id"]
     leads = client.get(f"/api/groups/{group_id}/leads").json()["items"]
     campaign_id = ready["campaign"]["id"]

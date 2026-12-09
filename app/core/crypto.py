@@ -24,6 +24,14 @@ def _key() -> bytes:
     return key
 
 
+def check_key() -> None:
+    """Raises RuntimeError when ENCRYPTION_KEY is missing or not 32 base64 bytes."""
+    try:
+        _key()
+    except (ValueError, TypeError) as e:
+        raise RuntimeError("ENCRYPTION_KEY is not valid base64") from e
+
+
 def encrypt(plaintext: str) -> str:
     nonce = os.urandom(12)
     ciphertext = AESGCM(_key()).encrypt(nonce, plaintext.encode(), None)

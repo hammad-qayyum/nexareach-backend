@@ -660,7 +660,11 @@ def update_campaign(
     if body.body_format is not None:
         campaign.body_format = body.body_format
     if body.body is not None:
-        campaign.body = sanitize(body.body) if campaign.body_format == BodyFormat.HTML else body.body
+        campaign.body = body.body
+    if campaign.body_format == BodyFormat.HTML and (body.body is not None or body.body_format is not None):
+        # Always clean what ends up as HTML, also when only the format changed: plain text saved
+        # earlier would otherwise become live HTML in the app.
+        campaign.body = sanitize(campaign.body)
     follow_ups_changed = False
     if body.follow_ups is not None:
         new_steps = _follow_ups(body.follow_ups)

@@ -3,7 +3,7 @@ from typing import Literal
 
 from fastapi import APIRouter, HTTPException, Request, Response, status
 from pydantic import BaseModel, Field
-from sqlalchemy import select
+from sqlalchemy import select, text
 
 from app.api.deps import DB, SESSION_COOKIE, CurrentSession, anonymous_actor, client_ip, user_agent
 from app.api.schemas import UserOut
@@ -77,7 +77,10 @@ def login(body: LoginIn, request: Request, response: Response, db: DB) -> LoginO
     email = auth_service.normalize_email(body.email)
     ip = client_ip(request)
 
-    if auth_service.is_rate_limited(db, email, ip):
+    # One login attempt per address at a time (until this request ends), so a burst of parallel guesses
+    # can't all slip past the limit before any failure is counted.
+    db.execute(text("SELECT pg_advisory_xact_lock(hashtext(:k))"), {"k": f"login:{email}"})
+    if auth_service.is_rate_limited(db, email, ip, password_step=True):
         raise HTTPException(status.HTTP_429_TOO_MANY_REQUESTS, "too_many_attempts")
 
     user = db.scalar(select(User).where(User.email == email))
@@ -216,6 +219,9 @@ def accept_invite(token: str, body: AcceptInviteIn, request: Request, db: DB) ->
 
 def _check_totp(db: DB, request: Request, user: User, code: str) -> None:
     ip = client_ip(request)
+    # Lock the user row until this request ends: two requests with the same code at once must not both
+    # pass before the used step is saved.
+    db.refresh(user, with_for_update=True)
     if auth_service.is_rate_limited(db, user.email, ip):
         raise HTTPException(status.HTTP_429_TOO_MANY_REQUESTS, "too_many_attempts")
     try:

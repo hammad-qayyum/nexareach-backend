@@ -50,7 +50,7 @@ class ScoreResult:
 # A line that starts the quoted earlier email. Gmail wraps its "On <date>, <name> <address>" line, so the
 # closing word may be on the next line.
 _REPLY_HEADER = regex.compile(
-    r"^\s*(?:"
+    r"^[ \t]*(?:"
     r"on\s.{0,250}?(?:\n.{0,160}?)?\bwrote\s*:"  # Gmail, Apple Mail (EN)
     r"|el\s.{0,250}?(?:\n.{0,160}?)?\bescribió\s*:"  # ES
     r"|le\s.{0,250}?(?:\n.{0,160}?)?\ba\s+écrit\s*:"  # FR
@@ -62,7 +62,8 @@ _REPLY_HEADER = regex.compile(
 )
 # Outlook: "From: …" followed within two lines by "Sent:" / "Date:" (and the same in other languages).
 _OUTLOOK_HEADER = regex.compile(
-    r"^\s*(?:from|de|von|da)\s*:.*\n(?:.*\n)?\s*(?:sent|date|enviado|fecha|envoyé|gesendet|datum|inviato)\s*:",
+    r"^[ \t]*(?:from|de|von|da)[ \t]*:.*\n(?:.*\n)?"
+    r"[ \t]*(?:sent|date|enviado|fecha|envoyé|gesendet|datum|inviato)\s*:",
     regex.IGNORECASE | regex.MULTILINE,
 )
 _SIGN_OFF = regex.compile(
@@ -95,9 +96,16 @@ def _without_signature(lines: list[str]) -> str:
             lines = lines[:i]
             break
     # A sign-off ("Best regards,", "Thanks,") followed only by a few short lines (name, title, phone).
+    # Counted once from the end, so a reply with thousands of lines stays fast.
+    after_ok = [False] * len(lines)
+    count, short = 0, True
+    for i in range(len(lines) - 1, -1, -1):
+        after_ok[i] = count <= 6 and short
+        if lines[i].strip():
+            count += 1
+            short = short and len(lines[i].strip()) <= 60
     for i, line in enumerate(lines):
-        rest = [x for x in lines[i + 1 :] if x.strip()]
-        if _SIGN_OFF.match(line) and len(rest) <= 6 and all(len(x.strip()) <= 60 for x in rest):
+        if after_ok[i] and _SIGN_OFF.match(line):
             lines = lines[:i]
             break
     return "\n".join(lines).strip()

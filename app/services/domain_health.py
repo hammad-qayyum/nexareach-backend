@@ -32,7 +32,7 @@ from app.core.crypto import decrypt
 from app.models import HealthCheck, HealthKind, HealthStatus, Mailbox, SmtpSecurity
 from app.services import alerts
 from app.services.app_settings import get_json
-from app.services.mailer import LOCAL_SMTP_HOSTS
+from app.services.mailer import INTERNAL_HOST, LOCAL_SMTP_HOSTS, is_internal_host
 
 log = logging.getLogger(__name__)
 
@@ -86,6 +86,8 @@ def dns_lookup(name: str, rdtype: str) -> list[str]:
 def cert_expiry(host: str, port: int, security: SmtpSecurity) -> datetime:
     """When the mail server's certificate expires. Raises ssl.SSLError if it isn't valid, OSError if the
     server can't be reached."""
+    if is_internal_host(host):
+        raise OSError(INTERNAL_HOST)
     context = ssl.create_default_context(cafile=certifi.where())
     if security == SmtpSecurity.STARTTLS:
         with smtplib.SMTP(host, port, timeout=TLS_TIMEOUT) as conn:
