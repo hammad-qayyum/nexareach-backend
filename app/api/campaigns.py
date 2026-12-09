@@ -699,8 +699,56 @@ def update_campaign(
     return _full(db, campaign)
 
 
+RECENT_SHOWN = 1000
+
+
+class RecentContactOut(BaseModel):
+    lead_id: int
+    email: str
+    name: str
+    last_emailed_at: datetime
+    days_ago: int
+    campaign_name: str
+
+
+class RecentContactsOut(BaseModel):
+    days: int
+    total: int
+    # The newest first, at most RECENT_SHOWN.
+    items: list[RecentContactOut]
+
+
+class StartIn(BaseModel):
+    # Leads another campaign emailed recently (see /recent-contacts) to email again anyway.
+    email_again: list[int] = Field(default_factory=list, max_length=100_000)
+    # All of them (also those past the shown list).
+    email_again_all: bool = False
+
+
+@router.get("/{campaign_id}/recent-contacts", response_model=RecentContactsOut)
+def recent_contacts(campaign_id: int, db: DB, _: EditorUser) -> RecentContactsOut:
+    """Before starting: who in this campaign was emailed by another campaign in the last 30 days."""
+    campaign = _get(db, campaign_id)
+    at = sending.now()
+    found = sending.recent_contacts(db, campaign, at)
+    items = [
+        RecentContactOut(
+            lead_id=lead.id,
+            email=lead.email,
+            name=" ".join(p for p in (lead.first_name, lead.last_name) if p),
+            last_emailed_at=when,
+            days_ago=max(0, (at - when).days),
+            campaign_name=name,
+        )
+        for lead, when, name in found[:RECENT_SHOWN]
+    ]
+    return RecentContactsOut(days=sending.OVERLAP_DAYS, total=len(found), items=items)
+
+
 @router.post("/{campaign_id}/start", response_model=CampaignOut)
-def start_campaign(campaign_id: int, db: DB, _: EditorUser, actor: CurrentActor) -> CampaignOut:
+def start_campaign(
+    campaign_id: int, db: DB, _: EditorUser, actor: CurrentActor, body: StartIn | None = None
+) -> CampaignOut:
     campaign = _get(db, campaign_id)
     if campaign.status != CampaignStatus.DRAFT:
         raise HTTPException(status.HTTP_409_CONFLICT, "campaign_not_draft")
@@ -728,7 +776,15 @@ def start_campaign(campaign_id: int, db: DB, _: EditorUser, actor: CurrentActor)
             return deals.check_for_start(db, hashes, at)
 
     try:
-        sending.start(db, campaign, actor, at, deals_check=check)
+        sending.start(
+            db,
+            campaign,
+            actor,
+            at,
+            deals_check=check,
+            email_again=set(body.email_again) if body else None,
+            email_again_all=bool(body and body.email_again_all),
+        )
     except DealsError as e:
         db.rollback()
         log.warning("campaign %s: Deals check failed: %s", campaign_id, e)

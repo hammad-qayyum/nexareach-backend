@@ -274,6 +274,49 @@ def test_nobody_is_emailed_twice_within_30_days(client, ready, db, smtp):
     assert counts["waiting"] == 2
 
 
+def _second_campaign_after_one_email(client, ready, db, smtp):
+    mailbox_id = ready["mailbox"]["id"]
+    client.post(f"/api/campaigns/{ready['campaign']['id']}/start")
+    sending.send_next(db, mailbox_id, sending.now(), smtp)
+    return client.post(
+        "/api/campaigns",
+        json={
+            "name": "Second",
+            "subject": "Hi",
+            "body": "Hello",
+            "group_ids": [ready["import"]["group"]["id"]],
+            "mailbox_ids": [mailbox_id],
+        },
+    ).json()
+
+
+def test_recently_emailed_people_are_shown_before_starting(client, ready, db, smtp):
+    second = _second_campaign_after_one_email(client, ready, db, smtp)
+    recent = client.get(f"/api/campaigns/{second['id']}/recent-contacts").json()
+    assert recent["days"] == 30 and recent["total"] == 1
+    (person,) = recent["items"]
+    assert person["email"] in smtp.sent[0]["To"].lower()
+    assert person["days_ago"] == 0 and person["campaign_name"] == "Intro"
+
+
+def test_chosen_people_are_emailed_again(client, ready, db, smtp):
+    second = _second_campaign_after_one_email(client, ready, db, smtp)
+    lead_id = client.get(f"/api/campaigns/{second['id']}/recent-contacts").json()["items"][0]["lead_id"]
+    start = f"/api/campaigns/{second['id']}/start"
+    counts = client.post(start, json={"email_again": [lead_id]}).json()["counts"]
+    assert counts["skipped"] == 0 and counts["waiting"] == 3
+    # Sending doesn't skip them later either: the earlier email was before this campaign started.
+    results = [sending.send_next(db, ready["mailbox"]["id"], sending.now(), smtp) for _ in range(3)]
+    assert "skipped" not in results
+
+
+def test_email_again_all(client, ready, db, smtp):
+    second = _second_campaign_after_one_email(client, ready, db, smtp)
+    start = f"/api/campaigns/{second['id']}/start"
+    counts = client.post(start, json={"email_again_all": True}).json()["counts"]
+    assert counts["skipped"] == 0 and counts["waiting"] == 3
+
+
 def test_preview_reports_unknown_variables(client, ready):
     r = client.post(
         "/api/campaigns/preview",

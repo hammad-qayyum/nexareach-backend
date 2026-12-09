@@ -51,7 +51,8 @@ from app.services.templates import add_footer, compose, compose_versioned, lead_
 
 log = logging.getLogger(__name__)
 
-# Nobody is emailed twice within this many days, by any campaign.
+# Someone emailed by another campaign within this many days is shown before a campaign starts, and only
+# emailed again if the person starting it ticks them (sending.recent_contacts).
 OVERLAP_DAYS = 30
 RETRY_DELAY = timedelta(minutes=15)
 MAX_RETRIES = 3
@@ -128,11 +129,18 @@ def on_do_not_contact(db: Session, email: str) -> bool:
     )
 
 
-def blocked_reason(db: Session, email: str, campaign_id: int, at: datetime) -> str | None:
-    """Why this address must not be emailed now, or None."""
+def blocked_reason(
+    db: Session, email: str, campaign_id: int, at: datetime, started_at: datetime | None = None
+) -> str | None:
+    """Why this address must not be emailed now, or None.
+
+    Emails before the campaign started were shown when it was started (and the person chose); only one
+    from another campaign SINCE then counts here: two running campaigns don't email someone twice."""
     if on_do_not_contact(db, email):
         return "do_not_contact"
     since = at - timedelta(days=OVERLAP_DAYS)
+    if started_at is not None:
+        since = max(since, started_at)
     recent = db.scalar(
         select(
             exists().where(
@@ -159,40 +167,101 @@ def blocked_reason(db: Session, email: str, campaign_id: int, at: datetime) -> s
 DealsCheck = Callable[[list[str]], dict[str, tuple[str, datetime | None]]]
 
 
+def campaign_leads(db: Session, campaign: Campaign) -> list[Lead]:
+    """Everyone in the campaign's groups, minus the leads left out."""
+    group_ids = [g.id for g in campaign.groups]
+    excluded = select(campaign_exclusions.c.lead_id).where(campaign_exclusions.c.campaign_id == campaign.id)
+    return list(
+        db.scalars(
+            select(Lead)
+            .join(lead_group_members, lead_group_members.c.lead_id == Lead.id)
+            .where(lead_group_members.c.group_id.in_(group_ids), Lead.id.not_in(excluded))
+            .order_by(Lead.id)
+            .distinct()
+        )
+    )
+
+
+def _dnc_lists(db: Session) -> tuple[set[str], set[str]]:
+    emails = set(db.scalars(select(DoNotContact.value).where(DoNotContact.kind == DncKind.EMAIL)))
+    domains = set(db.scalars(select(DoNotContact.value).where(DoNotContact.kind == DncKind.DOMAIN)))
+    return emails, domains
+
+
+def _on_lists(email: str, dnc_emails: set[str], dnc_domains: set[str]) -> bool:
+    return email in dnc_emails or _domain(email) in dnc_domains or privacy.email_hash(email) in dnc_emails
+
+
+def last_emailed(
+    db: Session, emails: set[str], at: datetime, campaign_id: int
+) -> dict[str, tuple[datetime, str]]:
+    """Address -> (when, campaign name) of the latest email from another campaign in the last OVERLAP_DAYS."""
+    since = at - timedelta(days=OVERLAP_DAYS)
+    latest: dict[str, tuple[datetime, str]] = {}
+    chunk = sorted(emails)
+    for i in range(0, len(chunk), 5000):
+        part = chunk[i : i + 5000]
+        first = (
+            select(CampaignRecipient.email, CampaignRecipient.sent_at, Campaign.name)
+            .join(Campaign, Campaign.id == CampaignRecipient.campaign_id)
+            .where(
+                CampaignRecipient.email.in_(part),
+                CampaignRecipient.status.in_(EMAILED),
+                CampaignRecipient.sent_at >= since,
+                CampaignRecipient.campaign_id != campaign_id,
+            )
+        )
+        follow_ups = (
+            select(CampaignRecipient.email, FollowUpEmail.sent_at, Campaign.name)
+            .join(FollowUpEmail, FollowUpEmail.recipient_id == CampaignRecipient.id)
+            .join(Campaign, Campaign.id == CampaignRecipient.campaign_id)
+            .where(
+                CampaignRecipient.email.in_(part),
+                FollowUpEmail.status == FollowUpStatus.SENT,
+                FollowUpEmail.sent_at >= since,
+                CampaignRecipient.campaign_id != campaign_id,
+            )
+        )
+        for email, sent_at, name in [*db.execute(first), *db.execute(follow_ups)]:
+            if sent_at is not None and (email not in latest or sent_at > latest[email][0]):
+                latest[email] = (sent_at, name)
+    return latest
+
+
+def recent_contacts(db: Session, campaign: Campaign, at: datetime) -> list[tuple[Lead, datetime, str]]:
+    """The campaign's leads another campaign emailed in the last OVERLAP_DAYS (newest first), with when and
+    which campaign: shown before starting, so the person decides who gets emailed again. Leads on the
+    do-not-contact list aren't included: they're never emailed."""
+    leads = campaign_leads(db, campaign)
+    dnc_emails, dnc_domains = _dnc_lists(db)
+    leads = [lead for lead in leads if not _on_lists(lead.email, dnc_emails, dnc_domains)]
+    latest = last_emailed(db, {lead.email for lead in leads}, at, campaign.id)
+    found = [(lead, *latest[lead.email]) for lead in leads if lead.email in latest]
+    return sorted(found, key=lambda row: row[1], reverse=True)
+
+
 def start(
-    db: Session, campaign: Campaign, actor: Actor, at: datetime, deals_check: DealsCheck | None = None
+    db: Session,
+    campaign: Campaign,
+    actor: Actor,
+    at: datetime,
+    deals_check: DealsCheck | None = None,
+    email_again: set[int] | None = None,
+    email_again_all: bool = False,
 ) -> dict[str, int]:
     """Fix the recipient list and set the campaign running. The caller has checked it can start.
 
     `deals_check` (when Deals' do-not-email list is switched on) gets every lead's hash and returns the
-    blocked ones; it may raise DealsError, before anything is saved."""
-    group_ids = [g.id for g in campaign.groups]
-    excluded = select(campaign_exclusions.c.lead_id).where(campaign_exclusions.c.campaign_id == campaign.id)
-    leads = db.scalars(
-        select(Lead)
-        .join(lead_group_members, lead_group_members.c.lead_id == Lead.id)
-        .where(lead_group_members.c.group_id.in_(group_ids), Lead.id.not_in(excluded))
-        .order_by(Lead.id)
-        .distinct()
-    ).all()
+    blocked ones; it may raise DealsError, before anything is saved.
+    Leads another campaign emailed in the last OVERLAP_DAYS are skipped unless their lead id is in
+    `email_again` (or `email_again_all`): the person starting the campaign chose them."""
+    leads = campaign_leads(db, campaign)
     blocked = deals_check([lead.email_hash for lead in leads]) if deals_check is not None else {}
 
-    dnc_emails = set(db.scalars(select(DoNotContact.value).where(DoNotContact.kind == DncKind.EMAIL)))
-    dnc_domains = set(db.scalars(select(DoNotContact.value).where(DoNotContact.kind == DncKind.DOMAIN)))
-    since = at - timedelta(days=OVERLAP_DAYS)
-    recent = set(
-        db.scalars(
-            select(CampaignRecipient.email).where(
-                CampaignRecipient.status.in_(EMAILED), CampaignRecipient.sent_at >= since
-            )
-        )
-    ) | set(
-        db.scalars(
-            select(CampaignRecipient.email)
-            .join(FollowUpEmail, FollowUpEmail.recipient_id == CampaignRecipient.id)
-            .where(FollowUpEmail.status == FollowUpStatus.SENT, FollowUpEmail.sent_at >= since)
-        )
-    )
+    dnc_emails, dnc_domains = _dnc_lists(db)
+    recent = set(last_emailed(db, {lead.email for lead in leads}, at, campaign.id))
+    chosen = email_again or set()
+    emailed_again = 0
 
     # One recipient per lead. Two leads may share an email when someone chose "keep both" for a
     # duplicate; each copy gets its own email, as the plan specifies.
@@ -216,14 +285,13 @@ def start(
             counts["blocked_by_deals"] = counts.get("blocked_by_deals", 0) + 1
             continue
         reason = None
-        if (
-            lead.email in dnc_emails
-            or _domain(lead.email) in dnc_domains
-            or privacy.email_hash(lead.email) in dnc_emails
-        ):
+        if _on_lists(lead.email, dnc_emails, dnc_domains):
             reason = "do_not_contact"
         elif lead.email in recent:
-            reason = "contacted_recently"
+            if email_again_all or lead.id in chosen:
+                emailed_again += 1
+            else:
+                reason = "contacted_recently"
         db.add(
             CampaignRecipient(
                 campaign_id=campaign.id,
@@ -244,7 +312,12 @@ def start(
         entity_type="campaign",
         entity_id=campaign.id,
         before={"status": CampaignStatus.DRAFT},
-        after={"status": CampaignStatus.RUNNING, **counts},
+        after={
+            "status": CampaignStatus.RUNNING,
+            **counts,
+            # Emailed by another campaign in the last OVERLAP_DAYS; the person starting chose to email them.
+            **({"emailed_again": emailed_again} if emailed_again else {}),
+        },
     )
     if counts["waiting"] == 0:
         _complete(db, campaign, at)
@@ -524,7 +597,7 @@ def send_next(
     if is_follow_up:
         return _send_follow_up(db, mailbox, recipient, campaign, at, deliver, rng)
 
-    reason = blocked_reason(db, recipient.email, campaign.id, at)
+    reason = blocked_reason(db, recipient.email, campaign.id, at, campaign.started_at)
     if reason:
         recipient.status = RecipientStatus.SKIPPED
         recipient.skip_reason = reason
