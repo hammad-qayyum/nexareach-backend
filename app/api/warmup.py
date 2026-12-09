@@ -8,6 +8,7 @@ from pydantic import BaseModel, EmailStr, Field, field_validator
 from sqlalchemy import func, select
 
 from app.api.deps import DB, CurrentActor, CurrentUser, EditorUser
+from app.api.mailboxes import _same_servers_or_new_password
 from app.core.config import get_settings
 from app.core.crypto import encrypt
 from app.models import (
@@ -249,8 +250,10 @@ def _get_helper(db: DB, helper_id: int) -> WarmupHelper:
 
 
 def _check_allowed(smtp_host: str, imap_host: str, security: SmtpSecurity) -> None:
-    if security == SmtpSecurity.NONE and not get_settings().smtp_allow_plain:
+    if security == SmtpSecurity.NONE and not mailer.plain_allowed(smtp_host):
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "plain_smtp_not_allowed")
+    if mailer.is_internal_host(smtp_host) or mailer.is_internal_host(imap_host):
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "mail_server_internal")
     if (
         get_settings().is_development
         and not {smtp_host.lower(), imap_host.lower()} <= mailer.LOCAL_SMTP_HOSTS
@@ -314,6 +317,8 @@ def update_helper(
         (body.imap_host or helper.imap_host).strip(),
         body.smtp_security or helper.smtp_security,
     )
+    if body.password is None:
+        _same_servers_or_new_password(helper, body, imap_clearable=False)
     before = snapshot(helper, HELPER_AUDIT_FIELDS)
     for field in ["display_name", "smtp_host", "smtp_username", "imap_host"]:
         value = getattr(body, field)

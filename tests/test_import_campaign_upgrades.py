@@ -196,7 +196,10 @@ def test_leads_left_out_before_start_are_not_emailed(client, setup, db):
 
 
 def test_sent_copy_is_saved_without_affecting_the_send(client, setup, db, monkeypatch):
-    client.patch(f"/api/mailboxes/{setup['mailbox_id']}", json={"imap_host": "mail.fastnexa.com"})
+    client.patch(
+        f"/api/mailboxes/{setup['mailbox_id']}",
+        json={"imap_host": "mail.fastnexa.com", "smtp_password": "app-password"},
+    )
     campaign = _campaign(client, setup)
     client.post(f"/api/campaigns/{campaign['id']}/start")
 

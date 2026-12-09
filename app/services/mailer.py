@@ -2,6 +2,7 @@
 
 import contextlib
 import imaplib
+import ipaddress
 import re
 import smtplib
 import socket
@@ -46,6 +47,13 @@ class Sent:
 LOCAL_SMTP_HOSTS = frozenset({"localhost", "127.0.0.1", "::1", "mailpit", "host.docker.internal"})
 
 
+def plain_allowed(host: str | None) -> bool:
+    """Unencrypted SMTP/IMAP (the password in clear text): only to a fake mail server on this computer, on a
+    test copy, with SMTP_ALLOW_PLAIN on. Never on the live site, even if the setting is turned on there."""
+    s = get_settings()
+    return s.smtp_allow_plain and s.is_test_copy and (host or "").strip().lower() in LOCAL_SMTP_HOSTS
+
+
 def development_block(mailbox: Mailbox) -> str | None:
     """Why this mailbox may not send here, or None. Only applies when APP_ENV=development."""
     if not get_settings().is_development or mailbox.smtp_host.strip().lower() in LOCAL_SMTP_HOSTS:
@@ -54,6 +62,38 @@ def development_block(mailbox: Mailbox) -> str | None:
         f"This is a development copy (APP_ENV=development), so it only sends through Mailpit. "
         f"{mailbox.email} uses the real mail server {mailbox.smtp_host}."
     )
+
+
+INTERNAL_HOST = (
+    "That server address points inside this server's own network, which isn't allowed. "
+    "Use the mail server's public address."
+)
+
+
+def is_internal_host(host: str) -> bool:
+    """True when `host` points inside this server's own network (the database, other containers, the cloud's
+    metadata service): someone who can edit mailboxes must not use the connection test to look around in
+    there. Always False on a test copy, which uses local fake mail servers. A name that doesn't resolve is
+    left to fail when connecting."""
+    if get_settings().is_test_copy:
+        return False
+    host = host.strip().strip("[]")
+    try:
+        return not ipaddress.ip_address(host.split("%")[0]).is_global  # an address typed as numbers
+    except ValueError:
+        pass
+    try:
+        infos = socket.getaddrinfo(host, None)
+    except (OSError, UnicodeError):
+        return False
+    for info in infos:
+        try:
+            address = ipaddress.ip_address(str(info[4][0]).split("%")[0])
+        except ValueError:
+            return True
+        if not address.is_global:
+            return True
+    return False
 
 
 GOOGLE_SMTP_HOSTS = frozenset({"smtp.gmail.com", "smtp.googlemail.com"})
@@ -92,13 +132,15 @@ def _smtp_xoauth2(conn: smtplib.SMTP, mailbox: Mailbox) -> None:
 def _connect(mailbox: Mailbox) -> smtplib.SMTP:
     # Mozilla's CA list from certifi, so TLS checks don't depend on the machine's own store
     # (python.org builds on macOS ship without one).
+    if is_internal_host(mailbox.smtp_host):
+        raise SendFailed(INTERNAL_HOST, temporary=False)
     context = ssl.create_default_context(cafile=certifi.where())
     if mailbox.smtp_security == SmtpSecurity.SSL:
         conn: smtplib.SMTP = smtplib.SMTP_SSL(
             mailbox.smtp_host, mailbox.smtp_port, timeout=TIMEOUT_SECONDS, context=context
         )
     else:
-        if mailbox.smtp_security == SmtpSecurity.NONE and not get_settings().smtp_allow_plain:
+        if mailbox.smtp_security == SmtpSecurity.NONE and not plain_allowed(mailbox.smtp_host):
             raise SendFailed("Unencrypted SMTP is turned off on this server.", temporary=False)
         conn = smtplib.SMTP(mailbox.smtp_host, mailbox.smtp_port, timeout=TIMEOUT_SECONDS)
         if mailbox.smtp_security == SmtpSecurity.STARTTLS:
@@ -224,7 +266,9 @@ class SentCopyFailed(Exception):
 
 def _imap_connection(host: str, port: int) -> imaplib.IMAP4:
     """IMAP over SSL; plain IMAP only for a test server on this computer (GreenMail), never a real one."""
-    if host.strip().lower() in LOCAL_SMTP_HOSTS and get_settings().smtp_allow_plain and port != 993:
+    if is_internal_host(host):
+        raise SentCopyFailed(INTERNAL_HOST)
+    if plain_allowed(host) and port != 993:
         return imaplib.IMAP4(host, port, timeout=TIMEOUT_SECONDS)
     context = ssl.create_default_context(cafile=certifi.where())
     return imaplib.IMAP4_SSL(host, port, ssl_context=context, timeout=TIMEOUT_SECONDS)

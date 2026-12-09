@@ -99,8 +99,8 @@ def to_text(html: str) -> str:
     writer.feed(html)
     writer.close()
     text = "".join(writer.out)
-    text = re.sub(r"[ \t]+\n", "\n", text)
-    text = re.sub(r"\n[ \t]+", "\n", text)
+    # Line by line, not with a regex: a long run of spaces would make one slow (quadratic).
+    text = "\n".join(line.strip(" \t") for line in text.split("\n"))
     return re.sub(r"\n{3,}", "\n\n", text).strip()
 
 

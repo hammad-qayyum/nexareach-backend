@@ -3,7 +3,7 @@
 
 import base64
 import json
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
 import httpx
 import pytest
@@ -11,6 +11,7 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
 from sqlalchemy import func, select
 
+from app.api.google import RESULT_COOKIE
 from app.core.config import get_settings
 from app.models import AuthMethod, Mailbox, Role, SmtpSecurity
 from app.services import domain_health, google_auth, mailer, sending
@@ -97,7 +98,7 @@ def test_settings_keep_secrets_hidden_and_check_the_key_file(client, admin, db):
     [
         ("https://localhost:3000", "google_oauth_localhost"),
         ("https://outreach.fastnexa.com", None),
-        ("http://154.57.211.128:9443", "google_oauth_needs_domain"),
+        ("http://203.0.113.7:9443", "google_oauth_needs_domain"),
         ("http://outreach.fastnexa.com", "google_oauth_needs_https"),
         # On the real server, localhost would send people back to their own computer.
         ("http://localhost:9443", "google_oauth_localhost"),
@@ -168,7 +169,9 @@ def test_reconnecting_needs_the_same_account(client, db, google, oauth_set_up):
     _, back = _connect(client, google)
     mailbox_id = int(back["mailbox"][0])
     _, back = _connect(client, google, email="someone@fastnexa.us", mailbox_id=mailbox_id)
-    assert back["google_error"] == ["google_wrong_account"] and back["got"] == ["someone@fastnexa.us"]
+    assert back["google_error"] == ["google_wrong_account"] and "got" not in back
+    # Free text goes in a short-lived cookie, never the address (a crafted link can't show made-up text).
+    assert json.loads(unquote(client.cookies[RESULT_COOKIE]))["got"] == "someone@fastnexa.us"
     # The same account again, even without a new refresh token, keeps working.
     _, back = _connect(client, google, mailbox_id=mailbox_id, refresh=None)
     assert back["google"] == ["connected"]

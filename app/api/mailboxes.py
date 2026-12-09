@@ -1,14 +1,13 @@
 import time
 from collections.abc import Callable
 from datetime import date, datetime
-from typing import Literal, Self
+from typing import Any, Literal, Self
 
 from fastapi import APIRouter, HTTPException, status
 from pydantic import BaseModel, EmailStr, Field, model_validator
 from sqlalchemy import delete, exists, select
 
 from app.api.deps import DB, CurrentActor, CurrentUser, EditorUser
-from app.core.config import get_settings
 from app.core.crypto import encrypt
 from app.models import (
     AuthMethod,
@@ -17,7 +16,9 @@ from app.models import (
     CampaignStatus,
     Mailbox,
     MailboxStatus,
+    Role,
     SmtpSecurity,
+    User,
     campaign_mailboxes,
 )
 from app.services import alerts, google_auth, mailer, warmup
@@ -222,6 +223,35 @@ def google_servers(email: str) -> dict:
     }
 
 
+def _same_servers_or_new_password(current: Any, body: Any, imap_clearable: bool = True) -> None:
+    """The saved password (or Google token) only ever goes to the servers it was given for.
+
+    Otherwise anyone who can edit mailboxes could point one at their own server and receive it.
+    """
+    def wanted(field: str) -> Any:
+        if field == "imap_host" and imap_clearable:
+            if "imap_host" not in body.model_fields_set:
+                return current.imap_host
+            return (body.imap_host or "").strip() or None
+        value = getattr(body, field)
+        if value is None:
+            return getattr(current, field)
+        return value.strip() if isinstance(value, str) else value
+
+    fields = ["smtp_host", "smtp_port", "smtp_username"]
+    if wanted("imap_host") is not None:  # removing the inbox server sends the password nowhere new
+        fields += ["imap_host", "imap_port"]
+    if any(wanted(f) != getattr(current, f) for f in fields):
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "password_needed_for_new_server")
+
+
+def _admin_only_for_google_admin(user: User) -> None:
+    """The admin connection can sign in as ANY address in the company's Google Workspace (the CEO's too), so
+    only admins choose which addresses NexaReach sends from and reads that way."""
+    if user.role != Role.ADMIN:
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "google_admin_admins_only")
+
+
 def _get(db: DB, mailbox_id: int) -> Mailbox:
     mailbox = db.get(Mailbox, mailbox_id)
     if mailbox is None:
@@ -229,9 +259,12 @@ def _get(db: DB, mailbox_id: int) -> Mailbox:
     return mailbox
 
 
-def _check_security(security: SmtpSecurity | None) -> None:
-    if security == SmtpSecurity.NONE and not get_settings().smtp_allow_plain:
+def _check_servers(security: SmtpSecurity | None, *hosts: str | None) -> None:
+    smtp_host = hosts[0] if hosts else None
+    if security == SmtpSecurity.NONE and not mailer.plain_allowed(smtp_host):
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "plain_smtp_not_allowed")
+    if any(host and mailer.is_internal_host(host) for host in hosts):
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "mail_server_internal")
 
 
 @router.get("", response_model=list[MailboxOut])
@@ -244,11 +277,13 @@ def list_mailboxes(db: DB, _: CurrentUser, include_archived: bool = False) -> li
 
 @router.post("", response_model=MailboxOut, status_code=status.HTTP_201_CREATED)
 def create_mailbox(body: MailboxIn, db: DB, user: EditorUser, actor: CurrentActor) -> MailboxOut:
-    _check_security(body.smtp_security)
+    if body.auth_method != AuthMethod.GOOGLE_ADMIN:
+        _check_servers(body.smtp_security, body.smtp_host, body.imap_host)
     email = normalize_email(body.email)
     if db.scalar(select(Mailbox.id).where(Mailbox.email == email)) is not None:
         raise HTTPException(status.HTTP_409_CONFLICT, "mailbox_exists")
     if body.auth_method == AuthMethod.GOOGLE_ADMIN:
+        _admin_only_for_google_admin(user)
         if not google_auth.settings(db).admin_configured:
             raise HTTPException(status.HTTP_400_BAD_REQUEST, "google_admin_not_set_up")
         servers = google_servers(email)
@@ -294,12 +329,17 @@ def create_mailbox(body: MailboxIn, db: DB, user: EditorUser, actor: CurrentActo
 
 @router.patch("/{mailbox_id}", response_model=MailboxOut)
 def update_mailbox(
-    mailbox_id: int, body: MailboxUpdateIn, db: DB, _: EditorUser, actor: CurrentActor
+    mailbox_id: int, body: MailboxUpdateIn, db: DB, user: EditorUser, actor: CurrentActor
 ) -> MailboxOut:
     mailbox = _get(db, mailbox_id)
-    _check_security(body.smtp_security)
+    if body.smtp_security is not None or body.smtp_host is not None or body.imap_host:
+        _check_servers(
+            body.smtp_security or mailbox.smtp_security, body.smtp_host or mailbox.smtp_host, body.imap_host
+        )
     if body.status == MailboxStatus.ACTIVE and mailbox.archived_at is not None:
         raise HTTPException(status.HTTP_409_CONFLICT, "mailbox_archived")
+    if body.smtp_password is None and body.auth_method != AuthMethod.GOOGLE_ADMIN:
+        _same_servers_or_new_password(mailbox, body)
     before = snapshot(mailbox, AUDIT_FIELDS)
     for field in ["display_name", "smtp_host", "smtp_username"]:
         value = getattr(body, field)
@@ -326,6 +366,7 @@ def update_mailbox(
         body.auth_method == AuthMethod.GOOGLE_ADMIN and mailbox.auth_method != AuthMethod.GOOGLE_ADMIN
     )
     if switched_to_admin:
+        _admin_only_for_google_admin(user)
         if not google_auth.settings(db).admin_configured:
             raise HTTPException(status.HTTP_400_BAD_REQUEST, "google_admin_not_set_up")
         for field, value in google_servers(mailbox.email).items():
