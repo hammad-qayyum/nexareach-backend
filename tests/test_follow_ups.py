@@ -1,6 +1,6 @@
 """Follow-up emails, reply checking (opt-outs, auto-replies, bounces) and invite emails."""
 
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 
 import pytest
 from sqlalchemy import select
@@ -472,3 +472,72 @@ def test_a_campaign_with_follow_ups_off_sends_only_the_first_email(client, db, s
     recipient = _start_and_send_first(client, db, smtp, campaign)
     assert recipient.next_follow_up_at is None
     assert client.get(f"/api/campaigns/{campaign['id']}").json()["status"] == "COMPLETED"
+
+
+def _progress(client, campaign, monkeypatch, at):
+    monkeypatch.setattr(sending, "now", lambda: at)
+    r = client.get(f"/api/campaigns/{campaign['id']}/follow-ups")
+    assert r.status_code == 200, r.text
+    return r.json()
+
+
+def test_follow_up_status_shows_each_step_as_it_goes(client, db, smtp, campaign, monkeypatch):
+    mailbox_id = campaign["mailbox_id"]
+    client.post(f"/api/campaigns/{campaign['id']}/start")
+    before = _progress(client, campaign, monkeypatch, TUESDAY_11AM_PKT)
+    assert before["waiting_for_first_email"] == 1 and before["emails_left"] == 2
+    assert before["current_step"] is None
+    assert [s["coming_later"] for s in before["steps"]] == [1, 1]
+
+    assert sending.send_next(db, mailbox_id, TUESDAY_11AM_PKT, smtp) == "sent"
+    p = _progress(client, campaign, monkeypatch, TUESDAY_11AM_PKT + timedelta(hours=1))
+    assert p["enabled"] and p["current_step"] == 1
+    assert (p["people_in_progress"], p["emails_left"], p["waiting_for_first_email"]) == (1, 2, 0)
+    one, two = p["steps"]
+    assert (one["step"], one["delay_days"], one["sent"], one["due_now"], one["scheduled"]) == (1, 3, 0, 0, 1)
+    due = TUESDAY_11AM_PKT + timedelta(days=3)
+    assert datetime.fromisoformat(one["first_due_at"]) == due
+    assert datetime.fromisoformat(one["sends_from"]) == due
+    assert datetime.fromisoformat(p["next_at"]) == due
+    assert (two["step"], two["scheduled"], two["coming_later"]) == (2, 0, 1)
+    # Friday 11:00 in Karachi.
+    assert p["by_day"] == [{"day": "2026-11-13", "step": 1, "count": 1}]
+
+    # Overdue: it counts as due now, on today.
+    late = due + timedelta(hours=2)
+    p = _progress(client, campaign, monkeypatch, late)
+    assert (p["steps"][0]["due_now"], p["steps"][0]["scheduled"]) == (1, 0)
+    assert datetime.fromisoformat(p["next_at"]) == late
+
+    assert sending.send_next(db, mailbox_id, due, smtp) == "follow_up_sent"
+    p = _progress(client, campaign, monkeypatch, due)
+    one, two = p["steps"]
+    assert (one["sent"], one["scheduled"], two["scheduled"]) == (1, 0, 1)
+    assert datetime.fromisoformat(one["last_sent_at"]) == due
+    assert (p["current_step"], p["emails_left"]) == (2, 1)
+
+    assert sending.send_next(db, mailbox_id, due + timedelta(days=4), smtp) == "follow_up_sent"
+    p = _progress(client, campaign, monkeypatch, due + timedelta(days=4))
+    assert (p["current_step"], p["next_at"], p["emails_left"], p["finished"]) == (None, None, 0, 1)
+    assert [s["sent"] for s in p["steps"]] == [1, 1] and p["by_day"] == []
+
+
+def test_follow_up_status_moves_due_ones_into_sending_hours(client, db, smtp, campaign, monkeypatch):
+    client.patch(f"/api/campaigns/{campaign['id']}", json={"start_hour": 9, "end_hour": 17})
+    _start_and_send_first(client, db, smtp, campaign)
+    client.post(f"/api/campaigns/{campaign['id']}/pause")
+    r = client.patch(f"/api/campaigns/{campaign['id']}", json={"start_hour": 9, "end_hour": 10})
+    assert r.status_code == 200, r.text
+    # Due Friday 11:00 in Karachi, after the 9-10 window: it can go on Saturday at 9:00 (04:00 UTC).
+    p = _progress(client, campaign, monkeypatch, TUESDAY_11AM_PKT)
+    step = p["steps"][0]
+    assert datetime.fromisoformat(step["first_due_at"]) == TUESDAY_11AM_PKT + timedelta(days=3)
+    assert datetime.fromisoformat(step["sends_from"]) == datetime(2026, 11, 14, 4, 0, tzinfo=UTC)
+
+
+def test_follow_up_status_counts_why_follow_ups_stopped(client, db, smtp, campaign, monkeypatch):
+    recipient = _start_and_send_first(client, db, smtp, campaign)
+    client.post(f"/api/campaigns/{campaign['id']}/recipients/{recipient.id}/replied")
+    p = _progress(client, campaign, monkeypatch, TUESDAY_11AM_PKT + timedelta(hours=1))
+    assert p["stopped"] == {"replied": 1}
+    assert (p["current_step"], p["people_in_progress"], p["emails_left"], p["finished"]) == (None, 0, 0, 0)
