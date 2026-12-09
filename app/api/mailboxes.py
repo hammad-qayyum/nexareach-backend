@@ -228,6 +228,7 @@ def _same_servers_or_new_password(current: Any, body: Any, imap_clearable: bool 
 
     Otherwise anyone who can edit mailboxes could point one at their own server and receive it.
     """
+
     def wanted(field: str) -> Any:
         if field == "imap_host" and imap_clearable:
             if "imap_host" not in body.model_fields_set:

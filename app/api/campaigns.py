@@ -1,14 +1,14 @@
 import logging
 import random
 import re
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from typing import Annotated, Any
 from zoneinfo import available_timezones
 
 from fastapi import APIRouter, HTTPException, Query, status
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel, EmailStr, Field, ValidationError, field_validator
+from pydantic import BaseModel, ConfigDict, EmailStr, Field, ValidationError, field_validator
 from sqlalchemy import Select, delete, func, or_, select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import selectinload
@@ -38,7 +38,7 @@ from app.models import (
     campaign_exclusions,
     lead_group_members,
 )
-from app.services import deals, drafts, mailer, pacing, replies, sending
+from app.services import deals, drafts, follow_up_progress, mailer, pacing, replies, sending
 from app.services.app_settings import BUSINESS_FIELDS, business_fields, email_footer
 from app.services.audit import changes, log_activity, snapshot
 from app.services.csv_export import csv_response
@@ -743,6 +743,65 @@ def recent_contacts(campaign_id: int, db: DB, _: EditorUser) -> RecentContactsOu
         for lead, when, name in found[:RECENT_SHOWN]
     ]
     return RecentContactsOut(days=sending.OVERLAP_DAYS, total=len(found), items=items)
+
+
+class FollowUpStepProgressOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    step: int
+    # None when the step was removed after some of it went out.
+    delay_days: int | None
+    sent: int
+    failed: int
+    sending: int
+    # A temporary error, tried again shortly (also counted in due_now or scheduled).
+    retrying: int
+    # Next in line for this step: already due (go out during sending hours), or due later.
+    due_now: int
+    scheduled: int
+    first_due_at: datetime | None
+    last_due_at: datetime | None
+    # When the first of them can actually go: the due time moved into the sending hours.
+    sends_from: datetime | None
+    first_sent_at: datetime | None
+    last_sent_at: datetime | None
+    # Still on an earlier step (or waiting for the opening email): they reach this step later.
+    coming_later: int
+
+
+class FollowUpDayOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    # The day in the campaign's timezone; anything already due is on today.
+    day: date
+    step: int
+    count: int
+
+
+class FollowUpProgressOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    enabled: bool
+    timezone: str
+    steps: list[FollowUpStepProgressOut]
+    current_step: int | None
+    next_at: datetime | None
+    people_in_progress: int
+    emails_left: int
+    waiting_for_first_email: int
+    finished: int
+    # Why follow-ups stopped early: replied, opted_out, bounced, do_not_contact, failed, cancelled, ...
+    stopped: dict[str, int]
+    by_day: list[FollowUpDayOut]
+
+
+@router.get("/{campaign_id}/follow-ups", response_model=FollowUpProgressOut)
+def follow_up_status(campaign_id: int, db: DB, _: CurrentUser) -> FollowUpProgressOut:
+    """Where the follow-ups stand: each step's numbers, who is due when, and why some stopped."""
+    campaign = _get(db, campaign_id)
+    return FollowUpProgressOut.model_validate(
+        follow_up_progress.progress(db, campaign, sending.now()), from_attributes=True
+    )
 
 
 @router.post("/{campaign_id}/start", response_model=CampaignOut)
