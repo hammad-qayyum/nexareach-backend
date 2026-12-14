@@ -551,7 +551,7 @@ def _set_dmarc(db):
     db.flush()
 
 
-def test_dmarc_reports_are_read_and_a_low_pass_rate_alerts(client, db, admin):
+def test_dmarc_reports_are_read_and_a_low_pass_rate_alerts(client, db, admin, monkeypatch):
     _set_dmarc(db)
     inbox = FakeInbox(_report_email(_report_xml("r1")), _report_email(_report_xml("r2"), kind="gz"))
     result = dmarc.check(db, DAY2, inbox)
@@ -564,6 +564,8 @@ def test_dmarc_reports_are_read_and_a_low_pass_rate_alerts(client, db, admin):
     db.get(Setting, dmarc.STATE_KEY).value = {}
     db.flush()
     assert dmarc.check(db, DAY2, inbox)["reports"] == 0
+    # The page shows the last 30 days: look at it as of the reports' dates, not today's.
+    monkeypatch.setattr("app.api.deliverability.now", lambda: DAY2)
     page = client.get("/api/deliverability/dmarc").json()
     assert page["rates"] == [{"domain": "fastnexa.com", "passed": 180, "total": 200}]
     failing = next(s for s in page["sources"] if s["source_ip"] == "203.0.113.9")

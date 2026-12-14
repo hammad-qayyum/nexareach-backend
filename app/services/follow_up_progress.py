@@ -6,6 +6,7 @@ A person's next follow-up is step follow_ups_sent + 1, due at next_follow_up_at;
 moment after that inside the sending hours (and the daily limits), so "due" is the earliest it can go.
 """
 
+from collections.abc import Collection
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
@@ -14,10 +15,10 @@ from sqlalchemy import Date, cast, func, select
 from sqlalchemy.orm import Session
 
 from app.models import Campaign, CampaignRecipient, FollowUpEmail, FollowUpStatus, RecipientStatus
-from app.services.sending import in_window_at
+from app.services.sending import days_off, in_window_at
 
 # How far ahead to look for the next open sending hour.
-_WINDOW_SEARCH_HOURS = 8 * 24
+_WINDOW_SEARCH_HOURS = 60 * 24  # long enough to step over a few weeks of holidays
 
 
 @dataclass
@@ -76,15 +77,16 @@ class Progress:
     by_day: list[DayPlan] = field(default_factory=list)
 
 
-def next_send_time(campaign: Campaign, at: datetime) -> datetime | None:
-    """The first moment at or after `at` inside the campaign's sending hours (campaign timezone)."""
+def next_send_time(campaign: Campaign, at: datetime, off: Collection[date] = ()) -> datetime | None:
+    """The first moment at or after `at` inside the campaign's sending hours and not on a day off
+    (campaign timezone)."""
     zone = campaign.timezone
-    if in_window_at(campaign, zone, at):
+    if in_window_at(campaign, zone, at, off):
         return at
     hour = at.astimezone(ZoneInfo(zone)).replace(minute=0, second=0, microsecond=0)
     for k in range(1, _WINDOW_SEARCH_HOURS + 1):
         candidate = hour + timedelta(hours=k)
-        if in_window_at(campaign, zone, candidate):
+        if in_window_at(campaign, zone, candidate, off):
             return candidate
     return None
 
@@ -94,6 +96,7 @@ def progress(db: Session, campaign: Campaign, at: datetime) -> Progress:
     enabled = campaign.follow_ups_enabled and bool(configured)
     total_steps = len(configured) if campaign.follow_ups_enabled else 0
     mine = CampaignRecipient.campaign_id == campaign.id
+    off = days_off(db, campaign)
 
     # What went out (or was tried), per step.
     tried: dict[int, StepProgress] = {}
@@ -143,7 +146,7 @@ def progress(db: Session, campaign: Campaign, at: datetime) -> Progress:
     ):
         s = step_of(n)
         s.due_now, s.scheduled, s.first_due_at, s.last_due_at = due, later, first, last
-        s.sends_from = next_send_time(campaign, max(first, at))
+        s.sends_from = next_send_time(campaign, max(first, at), off)
 
     waiting_first = (
         db.scalar(
