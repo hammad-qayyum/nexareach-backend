@@ -1,6 +1,7 @@
 """App settings stored in the settings table (key/value)."""
 
 from dataclasses import dataclass
+from datetime import date
 
 from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import insert
@@ -53,6 +54,27 @@ def set_json(db: Session, key: str, value: dict, user_id: int | None, *, secret:
             index_elements=[Setting.key], set_={"value": value, "is_secret": secret, "updated_by_id": user_id}
         )
     )
+
+
+# --- Company holidays: no campaign sends on these days -------------------------------------------------
+
+HOLIDAYS_KEY = "sending.holidays"  # {"days": ["2026-12-25", ...]}
+# A year of days off is plenty; it keeps the list (read on every send) small.
+MAX_HOLIDAYS = 366
+
+
+def company_holidays(db: Session) -> list[date]:
+    days = []
+    for value in get_json(db, HOLIDAYS_KEY).get("days", []):
+        try:
+            days.append(date.fromisoformat(value))
+        except (TypeError, ValueError):
+            continue
+    return sorted(set(days))
+
+
+def set_company_holidays(db: Session, days: list[date], user_id: int | None) -> None:
+    set_json(db, HOLIDAYS_KEY, {"days": [d.isoformat() for d in sorted(set(days))]}, user_id)
 
 
 # --- The opt-out line and postal address on campaign emails (Deals integration step 2) ----------------------

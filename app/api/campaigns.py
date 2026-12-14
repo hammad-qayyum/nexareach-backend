@@ -1,7 +1,7 @@
 import logging
 import random
 import re
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from typing import Annotated, Any
 from zoneinfo import available_timezones
 
@@ -38,13 +38,20 @@ from app.models import (
     campaign_exclusions,
     lead_group_members,
 )
-from app.services import deals, drafts, follow_up_progress, mailer, pacing, replies, sending
-from app.services.app_settings import BUSINESS_FIELDS, business_fields, email_footer
+from app.services import campaign_start, drafts, follow_up_progress, mailer, pacing, replies, sending
+from app.services.app_settings import BUSINESS_FIELDS, MAX_HOLIDAYS, business_fields, email_footer
 from app.services.audit import changes, log_activity, snapshot
 from app.services.csv_export import csv_response
 from app.services.deals_client import DealsError
-from app.services.email_html import sanitize, to_text
-from app.services.templates import FIXED_FIELDS, add_footer, compose, lead_fields, variables_used
+from app.services.email_html import sanitize
+from app.services.templates import (
+    FIXED_FIELDS,
+    add_footer,
+    add_signature,
+    compose,
+    lead_fields,
+    variables_used,
+)
 
 log = logging.getLogger(__name__)
 router = APIRouter(prefix="/campaigns", tags=["campaigns"])
@@ -65,6 +72,7 @@ AUDIT_FIELDS = [
     "send_days",
     "start_hour",
     "end_hour",
+    "holidays",
 ]
 # Fields that can change while a campaign is paused (they only affect emails not yet sent).
 PAUSED_EDITABLE = {
@@ -80,6 +88,7 @@ PAUSED_EDITABLE = {
     "send_days",
     "start_hour",
     "end_hour",
+    "holidays",
     "mailbox_ids",
 }
 # Best practice (Smartlead and others): never less than 3 minutes between two emails from one mailbox.
@@ -94,6 +103,13 @@ class Schedule(BaseModel):
     start_hour: int = Field(default=9, ge=0, le=23)
     end_hour: int = Field(default=17, ge=1, le=24)
     use_lead_timezone: bool = False
+    # Extra days off for this campaign, on top of the company holidays in Settings.
+    holidays: list[date] = Field(default_factory=list, max_length=MAX_HOLIDAYS)
+
+    @field_validator("holidays")
+    @classmethod
+    def sorted_days(cls, v: list[date]) -> list[date]:
+        return sorted(set(v))
 
     @field_validator("timezone")
     @classmethod
@@ -165,6 +181,7 @@ class CampaignUpdateIn(BaseModel):
     send_days: list[int] | None = None
     start_hour: int | None = None
     end_hour: int | None = None
+    holidays: list[date] | None = None
     # Any time, like the name: it only matters when a reply is handed to Deals. "" clears it.
     deals_service_key: str | None = Field(default=None, max_length=50)
 
@@ -238,6 +255,7 @@ class CampaignOut(BaseModel):
     start_hour: int
     end_hour: int
     use_lead_timezone: bool
+    holidays: list[date]
     deals_service_key: str | None = None
     # Leads in the chosen groups that were unticked before starting.
     excluded_count: int
@@ -245,6 +263,11 @@ class CampaignOut(BaseModel):
     finished_at: datetime | None
     created_at: datetime
     counts: Counts
+    # Start later: when this draft starts by itself, and who set it (None when not scheduled).
+    scheduled_start_at: datetime | None = None
+    scheduled_by: str | None = None
+    # Why the last scheduled start couldn't go ahead (an error code), until it is scheduled or started again.
+    scheduled_start_failed: str | None = None
     # Only on a running or paused campaign's own page, and left out while empty.
     company_holds: list[CompanyHold] = Field(default_factory=list, exclude_if=lambda v: not v)
 
@@ -449,17 +472,20 @@ def _out(c: Campaign, counts: Counts, excluded: int = 0) -> CampaignOut:
         start_hour=c.start_hour,
         end_hour=c.end_hour,
         use_lead_timezone=c.use_lead_timezone,
+        holidays=c.holidays or [],
         excluded_count=excluded,
         started_at=c.started_at,
         finished_at=c.finished_at,
         created_at=c.created_at,
         counts=counts,
+        scheduled_start_at=c.scheduled_start_at,
+        scheduled_by=(c.scheduled_start or {}).get("by") if c.scheduled_start_at else None,
+        scheduled_start_failed=(c.scheduled_start or {}).get("failed"),
     )
 
 
 def _has_content(c: Campaign) -> bool:
-    body = to_text(c.body) if c.body_format == BodyFormat.HTML else c.body
-    return bool(c.subject.strip() and body.strip())
+    return campaign_start.has_content(c)
 
 
 def _follow_ups(steps: list[FollowUpStep]) -> list[dict[str, Any]]:
@@ -571,6 +597,7 @@ def create_campaign(body: CampaignIn, db: DB, user: EditorUser, actor: CurrentAc
         send_days=body.send_days,
         start_hour=body.start_hour,
         end_hour=body.end_hour,
+        holidays=[d.isoformat() for d in body.holidays],
         created_by_id=user.id,
         deals_service_key=(body.deals_service_key or "").strip() or None,
         groups=_load(db, LeadGroup, body.group_ids, "group_not_found"),
@@ -603,6 +630,7 @@ def preview(body: PreviewIn, db: DB, _: CurrentUser) -> PreviewOut:
     footer = email_footer(db)
     for _ in range(3):
         subject, text, html = compose(body.subject, body.body, fields, sender_name, rng, body.body_format)
+        text, html = add_signature(text, html, mailbox.signature if mailbox else "")
         text, html = add_footer(text, html, footer)
         versions.append(PreviewVersion(subject=subject, body=text, html=html))
     available = _available_fields(db, body.group_ids)
@@ -649,7 +677,7 @@ def update_campaign(
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "invalid_hours")
 
     before = _snapshot(campaign)
-    for field, value in schedule.model_dump().items():
+    for field, value in schedule.model_dump(mode="json").items():
         setattr(campaign, field, value)
     if body.name is not None:
         campaign.name = body.name.strip()
@@ -809,38 +837,13 @@ def start_campaign(
     campaign_id: int, db: DB, _: EditorUser, actor: CurrentActor, body: StartIn | None = None
 ) -> CampaignOut:
     campaign = _get(db, campaign_id)
-    if campaign.status != CampaignStatus.DRAFT:
-        raise HTTPException(status.HTTP_409_CONFLICT, "campaign_not_draft")
-    if not _has_content(campaign):
-        raise HTTPException(status.HTTP_400_BAD_REQUEST, "content_missing")
-    if campaign.follow_ups_enabled and any(
-        not str(f.get("body", "")).strip() for f in campaign.follow_ups or []
-    ):
-        raise HTTPException(status.HTTP_400_BAD_REQUEST, "follow_up_empty")
-    if not campaign.groups:
-        raise HTTPException(status.HTTP_400_BAD_REQUEST, "no_groups")
-    if not any(m.status == MailboxStatus.ACTIVE for m in campaign.mailboxes):
-        raise HTTPException(status.HTTP_400_BAD_REQUEST, "no_active_mailbox")
-    if any(mailer.development_block(m) for m in campaign.mailboxes):
-        raise HTTPException(status.HTTP_400_BAD_REQUEST, "dev_real_mailbox")
-    footer = email_footer(db)
-    if footer is not None and not footer.postal_address:
-        # Every email carries the postal address once the opt-out footer is on (CAN-SPAM).
-        raise HTTPException(status.HTTP_400_BAD_REQUEST, "postal_address_required")
-    at = sending.now()
-    check = None
-    if deals.blocklist_enabled(db):
-        # Check 2: Deals itself is asked about every recipient. If it can't be asked, nobody is emailed.
-        def check(hashes: list[str]) -> dict[str, tuple[str, datetime | None]]:
-            return deals.check_for_start(db, hashes, at)
-
+    _check_can_start(db, campaign)
     try:
-        sending.start(
+        campaign_start.run(
             db,
             campaign,
             actor,
-            at,
-            deals_check=check,
+            sending.now(),
             email_again=set(body.email_again) if body else None,
             email_again_all=bool(body and body.email_again_all),
         )
@@ -850,6 +853,141 @@ def start_campaign(
         raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "deals_check_failed") from e
     db.commit()
     return _full(db, campaign)
+
+
+def _check_can_start(db: DB, campaign: Campaign) -> None:
+    reason = campaign_start.problem(db, campaign)
+    if reason == "campaign_not_draft":
+        raise HTTPException(status.HTTP_409_CONFLICT, reason)
+    if reason:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, reason)
+
+
+# Start later: at least a couple of minutes ahead, at most three months.
+SCHEDULE_MIN_AHEAD = timedelta(minutes=2)
+SCHEDULE_MAX_AHEAD = timedelta(days=90)
+
+
+class ScheduleStartIn(StartIn):
+    start_at: datetime
+
+    @field_validator("start_at")
+    @classmethod
+    def with_timezone(cls, v: datetime) -> datetime:
+        if v.tzinfo is None:
+            raise ValueError("give the time with its timezone")
+        return v.astimezone(UTC)
+
+
+@router.post("/{campaign_id}/schedule", response_model=CampaignOut)
+def schedule_start(
+    campaign_id: int, body: ScheduleStartIn, db: DB, user: EditorUser, actor: CurrentActor
+) -> CampaignOut:
+    """Start later: the draft starts by itself at start_at, with the same checks as starting now (they
+    run again then). Scheduling again moves the time."""
+    campaign = _get(db, campaign_id)
+    _check_can_start(db, campaign)
+    at = sending.now()
+    if body.start_at < at + SCHEDULE_MIN_AHEAD:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "schedule_too_soon")
+    if body.start_at > at + SCHEDULE_MAX_AHEAD:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "schedule_too_far")
+    before = campaign.scheduled_start_at
+    campaign.scheduled_start_at = body.start_at
+    campaign.scheduled_start = {
+        "email_again": sorted(set(body.email_again)),
+        "email_again_all": body.email_again_all,
+        "by_user_id": user.id,
+        "by": user.email,
+    }
+    log_activity(
+        db,
+        actor,
+        "campaign.scheduled",
+        entity_type="campaign",
+        entity_id=campaign.id,
+        before={"start_at": before.isoformat()} if before else None,
+        after={
+            "start_at": body.start_at.isoformat(),
+            **({"email_again": len(set(body.email_again))} if body.email_again else {}),
+            **({"email_again_all": True} if body.email_again_all else {}),
+        },
+    )
+    db.commit()
+    return _full(db, campaign)
+
+
+@router.delete("/{campaign_id}/schedule", response_model=CampaignOut)
+def cancel_schedule(campaign_id: int, db: DB, _: EditorUser, actor: CurrentActor) -> CampaignOut:
+    """Don't start by itself after all (also clears the note about a scheduled start that failed)."""
+    campaign = _get(db, campaign_id)
+    planned = campaign.scheduled_start_at
+    if planned is None and campaign.scheduled_start is None:
+        return _full(db, campaign)
+    campaign.scheduled_start_at = None
+    campaign.scheduled_start = None
+    if planned is not None:
+        log_activity(
+            db,
+            actor,
+            "campaign.schedule_cancelled",
+            entity_type="campaign",
+            entity_id=campaign.id,
+            before={"start_at": planned.isoformat()},
+        )
+    db.commit()
+    return _full(db, campaign)
+
+
+@router.post("/{campaign_id}/copy", response_model=CampaignOut, status_code=status.HTTP_201_CREATED)
+def copy_campaign(campaign_id: int, db: DB, user: EditorUser, actor: CurrentActor) -> CampaignOut:
+    """A new draft with the same emails, follow-ups, settings, lead groups, mailboxes and left-out leads.
+    Nothing about who was emailed is copied."""
+    source = _get(db, campaign_id)
+    name = f"Copy of {source.name}"
+    copy = Campaign(
+        name=name if len(name) <= 200 else name[:199] + "…",
+        status=CampaignStatus.DRAFT,
+        subject=source.subject,
+        body=source.body,
+        body_format=source.body_format,
+        follow_ups=[dict(f) for f in source.follow_ups or []],
+        follow_ups_enabled=source.follow_ups_enabled,
+        use_lead_timezone=source.use_lead_timezone,
+        gap_min_seconds=source.gap_min_seconds,
+        gap_max_seconds=source.gap_max_seconds,
+        timezone=source.timezone,
+        send_days=list(source.send_days),
+        start_hour=source.start_hour,
+        end_hour=source.end_hour,
+        holidays=list(source.holidays or []),
+        created_by_id=user.id,
+        deals_service_key=source.deals_service_key,
+        groups=list(source.groups),
+        # Archived mailboxes can't send any more: they're left off the copy.
+        mailboxes=[m for m in source.mailboxes if m.archived_at is None],
+    )
+    db.add(copy)
+    db.flush()
+    excluded = db.scalars(
+        select(campaign_exclusions.c.lead_id).where(campaign_exclusions.c.campaign_id == source.id)
+    ).all()
+    for start in range(0, len(excluded), 1000):
+        db.execute(
+            insert(campaign_exclusions).values(
+                [{"campaign_id": copy.id, "lead_id": lid} for lid in excluded[start : start + 1000]]
+            )
+        )
+    log_activity(
+        db,
+        actor,
+        "campaign.created",
+        entity_type="campaign",
+        entity_id=copy.id,
+        after={**_snapshot(copy), "copied_from": source.id},
+    )
+    db.commit()
+    return _full(db, copy)
 
 
 def _transition(
@@ -935,6 +1073,7 @@ def send_test(campaign_id: int, body: SendTestIn, db: DB, _: EditorUser, actor: 
         campaign.subject, campaign.body, fields, mailbox.display_name, rng, campaign.body_format
     )
     subject = f"[Test] {subject}"
+    text, html = add_signature(text, html, mailbox.signature)
     footer = email_footer(db)
     text, html = add_footer(text, html, footer)
     unsubscribe = footer is not None
@@ -944,6 +1083,7 @@ def send_test(campaign_id: int, body: SendTestIn, db: DB, _: EditorUser, actor: 
     if body.include_follow_ups and campaign.follow_ups_enabled:
         for step in campaign.follow_ups or []:
             _, follow_text, _ = compose("", step["body"], fields, mailbox.display_name, rng)
+            follow_text, _ = add_signature(follow_text, None, mailbox.signature)
             follow_text, _ = add_footer(follow_text, None, footer)
             thread = [m["Message-ID"] for m in messages]
             messages.append(

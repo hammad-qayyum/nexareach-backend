@@ -5,6 +5,7 @@ from app.api.health import WORKER_HEARTBEAT_KEY
 from app.core.db import SessionLocal
 from app.models import Setting
 from app.services import (
+    campaign_start,
     deals,
     deals_events,
     deals_handover,
@@ -33,6 +34,14 @@ def heartbeat(timestamp: int) -> None:
             .on_conflict_do_update(index_elements=[Setting.key], set_={"value": value, "updated_at": now()})
         )
         db.commit()
+
+
+@app.periodic(cron="* * * * *")
+@app.task(queueing_lock="scheduled-starts")
+def scheduled_starts(timestamp: int) -> None:
+    """Start later: drafts whose chosen start time has come start now."""
+    with SessionLocal() as db:
+        campaign_start.start_scheduled(db, now())
 
 
 @app.periodic(cron="* * * * *")

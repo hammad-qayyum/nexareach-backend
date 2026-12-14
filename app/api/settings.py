@@ -1,3 +1,5 @@
+from datetime import date
+
 from fastapi import APIRouter, HTTPException, status
 from pydantic import BaseModel, Field
 
@@ -7,9 +9,12 @@ from app.services.app_settings import (
     EMAIL_FOOTER_KEY,
     FOOTER_BUSINESS_NAME,
     FOOTER_POSTAL_ADDRESS,
+    MAX_HOLIDAYS,
+    company_holidays,
     email_footer_settings,
     get_footer,
     get_value,
+    set_company_holidays,
     set_json,
     set_value,
 )
@@ -112,3 +117,33 @@ def update_email_footer(
         )
         db.commit()
     return EmailFooterSettings(**after)
+
+
+class HolidaySettings(BaseModel):
+    # Company-wide days off: no campaign sends on them (each campaign can add its own days too).
+    days: list[date] = Field(default_factory=list, max_length=MAX_HOLIDAYS)
+
+
+@router.get("/holidays", response_model=HolidaySettings)
+def read_holidays(db: DB, _: CurrentUser) -> HolidaySettings:
+    return HolidaySettings(days=company_holidays(db))
+
+
+@router.put("/holidays", response_model=HolidaySettings)
+def update_holidays(body: HolidaySettings, db: DB, user: EditorUser, actor: CurrentActor) -> HolidaySettings:
+    before = company_holidays(db)
+    after = sorted(set(body.days))
+    if before != after:
+        set_company_holidays(db, after, user.id)
+        added = sorted(set(after) - set(before))
+        removed = sorted(set(before) - set(after))
+        log_activity(
+            db,
+            actor,
+            "settings.holidays_updated",
+            entity_type="settings",
+            before={"removed": [d.isoformat() for d in removed]} if removed else None,
+            after={"added": [d.isoformat() for d in added]} if added else None,
+        )
+        db.commit()
+    return HolidaySettings(days=after)

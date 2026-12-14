@@ -89,6 +89,14 @@ class Campaign(TimestampMixin, Base):
     follow_ups: Mapped[list[dict[str, Any]]] = mapped_column(JSONB, default=list, server_default="[]")
     # Follow-ups are optional: switched off, the steps above are kept but nothing is sent.
     follow_ups_enabled: Mapped[bool] = mapped_column(Boolean, default=True, server_default="true")
+    # Extra days off for this campaign (ISO dates, "2026-12-25"), on top of the company-wide holidays in
+    # Settings. Nothing is sent on a day off, in the timezone the sending hours are counted in.
+    holidays: Mapped[list[str]] = mapped_column(JSONB, default=list, server_default="[]")
+    # Start later: a draft starts by itself at this time (the worker checks every minute).
+    scheduled_start_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # {"email_again": [lead ids], "email_again_all": bool, "by_user_id": id, "by": email} while scheduled;
+    # {"failed": code, "failed_at": iso} when the scheduled start couldn't go ahead.
+    scheduled_start: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
 
     started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))

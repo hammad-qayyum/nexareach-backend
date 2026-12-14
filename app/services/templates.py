@@ -65,6 +65,19 @@ def variables_used(*texts: str) -> set[str]:
     return {m.group(1) for t in texts for m in VARIABLE.finditer(t)}
 
 
+def add_signature(text: str, html_body: str | None, signature: str) -> tuple[str, str | None]:
+    """The mailbox's signature under the email (before the opt-out footer). Plain text; in HTML emails its
+    lines are escaped and kept as written."""
+    signature = signature.strip()
+    if not signature:
+        return text, html_body
+    new_text = text.rstrip() + "\n\n" + signature + "\n"
+    if html_body is None:
+        return new_text, None
+    lines = "<br>".join(html.escape(line) for line in signature.splitlines())
+    return new_text, f"{html_body}<p>{lines}</p>"
+
+
 def add_footer(text: str, html_body: str | None, footer: Any) -> tuple[str, str | None]:
     """The opt-out line as the last line, then the postal address in small print (Settings → Emails).
     `footer`: app_settings.EmailFooter, or None to leave the email exactly as written."""

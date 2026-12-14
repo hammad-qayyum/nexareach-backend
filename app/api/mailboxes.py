@@ -35,6 +35,7 @@ RETRY_PAUSE_SECONDS = 3
 AUDIT_FIELDS = [
     "email",
     "display_name",
+    "signature",
     "smtp_host",
     "smtp_port",
     "smtp_security",
@@ -51,6 +52,16 @@ AUDIT_FIELDS = [
 ]
 
 
+# A few lines: name, title, phone, website. Longer signatures look like newsletters to spam filters.
+SIGNATURE_MAX = 1000
+
+
+def _clean_signature(value: str) -> str:
+    """Trailing spaces and blank lines at the ends off; Windows line endings made plain."""
+    lines = [line.rstrip() for line in value.replace("\r\n", "\n").replace("\r", "\n").split("\n")]
+    return "\n".join(lines).strip("\n")
+
+
 class CheckOut(BaseModel):
     ok: bool
     detail: str
@@ -60,6 +71,8 @@ class MailboxOut(BaseModel):
     id: int
     email: str
     display_name: str
+    # Added under every campaign email and follow-up from this mailbox.
+    signature: str
     smtp_host: str
     smtp_port: int
     smtp_security: SmtpSecurity
@@ -105,6 +118,7 @@ class MailboxOut(BaseModel):
 class MailboxIn(BaseModel):
     email: EmailStr
     display_name: str = Field(min_length=1, max_length=200)
+    signature: str = Field(default="", max_length=SIGNATURE_MAX)
     # PASSWORD: the servers below with a password (webmail / cPanel, or Gmail with an App Password).
     # GOOGLE_ADMIN: a Google Workspace mailbox through the admin connection (Settings → Google): no servers
     # or password needed. ("Connect with Google" mailboxes are added through /api/google/connect instead.)
@@ -138,6 +152,8 @@ class MailboxIn(BaseModel):
 
 class MailboxUpdateIn(BaseModel):
     display_name: str | None = Field(default=None, min_length=1, max_length=200)
+    # "" removes it.
+    signature: str | None = Field(default=None, max_length=SIGNATURE_MAX)
     smtp_host: str | None = Field(default=None, min_length=1, max_length=255)
     smtp_port: int | None = Field(default=None, ge=1, le=65535)
     smtp_security: SmtpSecurity | None = None
@@ -162,6 +178,7 @@ def _out(db: DB, m: Mailbox, connection: CheckOut | None = None) -> MailboxOut:
         id=m.id,
         email=m.email,
         display_name=m.display_name,
+        signature=m.signature,
         smtp_host=m.smtp_host,
         smtp_port=m.smtp_port,
         smtp_security=m.smtp_security,
@@ -301,6 +318,7 @@ def create_mailbox(body: MailboxIn, db: DB, user: EditorUser, actor: CurrentActo
     mailbox = Mailbox(
         email=email,
         display_name=body.display_name.strip(),
+        signature=_clean_signature(body.signature),
         auth_method=body.auth_method,
         **servers,
         daily_cap=body.daily_cap,
@@ -346,6 +364,8 @@ def update_mailbox(
         value = getattr(body, field)
         if value is not None:
             setattr(mailbox, field, value.strip())
+    if body.signature is not None:
+        mailbox.signature = _clean_signature(body.signature)
     if "imap_host" in body.model_fields_set:
         new_host = (body.imap_host or "").strip() or None
         if new_host != mailbox.imap_host:

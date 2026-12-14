@@ -15,8 +15,8 @@ the 30-day rule like any other email.
 
 import logging
 import random
-from collections.abc import Callable
-from datetime import UTC, datetime, timedelta
+from collections.abc import Callable, Collection
+from datetime import UTC, date, datetime, timedelta
 from email.message import EmailMessage
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -45,9 +45,9 @@ from app.models import (
     lead_group_members,
 )
 from app.services import deals, delivery, mailer, pacing, placement, privacy, warmup
-from app.services.app_settings import business_fields, email_footer
+from app.services.app_settings import business_fields, company_holidays, email_footer
 from app.services.audit import SYSTEM, Actor, log_activity
-from app.services.templates import add_footer, compose, compose_versioned, lead_fields
+from app.services.templates import add_footer, add_signature, compose, compose_versioned, lead_fields
 
 log = logging.getLogger(__name__)
 
@@ -77,8 +77,19 @@ def now() -> datetime:
     return datetime.now(UTC)
 
 
-def in_window(campaign: Campaign, at: datetime) -> bool:
-    return in_window_at(campaign, campaign.timezone, at)
+def in_window(campaign: Campaign, at: datetime, days_off: Collection[date] = ()) -> bool:
+    return in_window_at(campaign, campaign.timezone, at, days_off)
+
+
+def days_off(db: Session, campaign: Campaign) -> frozenset[date]:
+    """The company's holidays (Settings) and the campaign's own extra days off."""
+    own = set()
+    for value in campaign.holidays or []:
+        try:
+            own.add(date.fromisoformat(value))
+        except (TypeError, ValueError):
+            continue
+    return frozenset(company_holidays(db)) | own
 
 
 def sent_today(db: Session, mailbox_id: int, at: datetime) -> int:
@@ -248,6 +259,7 @@ def start(
     deals_check: DealsCheck | None = None,
     email_again: set[int] | None = None,
     email_again_all: bool = False,
+    extra_log: dict[str, Any] | None = None,
 ) -> dict[str, int]:
     """Fix the recipient list and set the campaign running. The caller has checked it can start.
 
@@ -317,6 +329,7 @@ def start(
             **counts,
             # Emailed by another campaign in the last OVERLAP_DAYS; the person starting chose to email them.
             **({"emailed_again": emailed_again} if emailed_again else {}),
+            **(extra_log or {}),
         },
     )
     if counts["waiting"] == 0:
@@ -368,9 +381,14 @@ def finish_if_done(db: Session, campaign_id: int, at: datetime) -> None:
         _finish_if_done(db, campaign, at)
 
 
-def in_window_at(campaign: Campaign, zone: str, at: datetime) -> bool:
+def in_window_at(campaign: Campaign, zone: str, at: datetime, days_off: Collection[date] = ()) -> bool:
+    """Inside the sending hours, on a sending day that isn't a day off, in this timezone."""
     local = at.astimezone(ZoneInfo(zone))
-    return local.weekday() in campaign.send_days and campaign.start_hour <= local.hour < campaign.end_hour
+    return (
+        local.weekday() in campaign.send_days
+        and campaign.start_hour <= local.hour < campaign.end_hour
+        and local.date() not in days_off
+    )
 
 
 # --- Follow-up helpers --------------------------------------------------------------------------------
@@ -460,6 +478,7 @@ def reschedule_follow_ups(db: Session, campaign: Campaign) -> int:
 def _open_query(db: Session, campaign: Campaign, at: datetime, due: list[Any]) -> Select | None:
     """Rows of this campaign whose sending window is open now, or None when it is closed for all of them."""
     query = select(CampaignRecipient)
+    off = days_off(db, campaign)
     if campaign.use_lead_timezone:
         # Each lead's own local time decides; leads without a timezone use the campaign's.
         zone = func.coalesce(Lead.timezone, campaign.timezone)
@@ -470,11 +489,11 @@ def _open_query(db: Session, campaign: Campaign, at: datetime, due: list[Any]) -
             .join(Lead, Lead.id == CampaignRecipient.lead_id)
             .where(*due)
         ).all()
-        open_zones = [z for z in zones if in_window_at(campaign, z, at)]
+        open_zones = [z for z in zones if in_window_at(campaign, z, at, off)]
         if not open_zones:
             return None
         return query.join(Lead, Lead.id == CampaignRecipient.lead_id).where(zone.in_(open_zones))
-    if not in_window(campaign, at):
+    if not in_window(campaign, at, off):
         return None
     return query
 
@@ -615,6 +634,7 @@ def send_next(
         campaign.body_format,
     )
     recipient.subject_version = version[:998]
+    body, html = add_signature(body, html, mailbox.signature)
     footer = email_footer(db)
     body, html = add_footer(body, html, footer)
     msg = mailer.build_message(
@@ -724,6 +744,7 @@ def _send_follow_up(
     _, body, _ = compose(
         "", steps[step - 1]["body"], {**business_fields(db), **lead_fields(lead)}, mailbox.display_name, rng
     )
+    body, _ = add_signature(body, None, mailbox.signature)
     footer = email_footer(db)
     body, _ = add_footer(body, None, footer)
     subject = reply_subject(recipient.subject_sent)
